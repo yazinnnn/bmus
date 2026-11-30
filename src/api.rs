@@ -1737,11 +1737,13 @@ impl Api {
                         .iter()
                         .filter_map(|p| p["src"].as_str().map(str::to_string))
                         .collect();
-                    if item.body.is_empty() {
-                        item.body = format!("[图片 x{}]", item.images);
-                    }
-                    if item.text.is_empty() {
-                        item.text = format!("[图片 x{}]", item.images);
+                    if item.images > 0 {
+                        if item.body.is_empty() {
+                            item.body = format!("[图片 x{}]", item.images);
+                        }
+                        if item.text.is_empty() {
+                            item.text = format!("[图片 x{}]", item.images);
+                        }
                     }
                 } else if major["article"].is_object() {
                     let a = &major["article"];
@@ -1782,7 +1784,8 @@ impl Api {
                         }
                     }
                 }
-                if item.text.is_empty()
+                let body_blank = item.text.is_empty() || item.text.starts_with("[图片 x0]");
+                if body_blank
                     && matches!(item.kind.as_str(), "文字" | "图文")
                     && item.image_urls.is_empty()
                 {
@@ -2243,4 +2246,5 @@ fn find_i64(v: &Value, key: &str) -> Option<i64> {
         _ => None,
     }
 }
+
 

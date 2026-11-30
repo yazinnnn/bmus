@@ -1236,9 +1236,10 @@ impl App {
     fn open_dyn_comments(&mut self, d: &DynItem) {
         // feed 卡片有时不给正文/图片，用详情接口补齐
         let mut item = d.clone();
-        if item.body.trim().is_empty() || item.image_urls.is_empty() {
+        let body_blank = item.body.trim().is_empty() || item.body.starts_with("[图片 x0]");
+        if body_blank || item.image_urls.is_empty() {
             if let Ok((text, urls)) = self.api.dynamic_detail_text(&item.id) {
-                if item.body.trim().is_empty() && !text.is_empty() {
+                if (item.body.trim().is_empty() || item.body.starts_with("[图片 x0]")) && !text.is_empty() {
                     item.body = text.clone();
                     if item.text.is_empty() {
                         item.text = fit(&text, 40);
