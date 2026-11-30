@@ -1717,6 +1717,12 @@ impl Api {
                     ctype: if btype > 0 { btype } else { 17 },
                     oid: if boid.is_empty() { it["id_str"].as_str().unwrap_or("").to_string() } else { boid },
                 };
+                if matches!(
+                    it["type"].as_str(),
+                    Some("DYNAMIC_TYPE_WORD") | Some("DYNAMIC_TYPE_OPUS")
+                ) {
+                    item.kind = "文字".into();
+                }
                 if major["archive"].is_object() {
                     let a = &major["archive"];
                     item.kind = "视频".into();
@@ -1776,12 +1782,63 @@ impl Api {
                         }
                     }
                 }
+                if item.text.is_empty()
+                    && matches!(item.kind.as_str(), "文字" | "图文")
+                    && item.image_urls.is_empty()
+                {
+                    if let Ok((t, urls)) = self.opus_detail_text(&item.id) {
+                        if !t.is_empty() {
+                            item.text = t.lines().next().unwrap_or("").chars().take(60).collect();
+                            item.body = t;
+                        }
+                        if item.image_urls.is_empty() {
+                            item.image_urls = urls;
+                        }
+                    }
+                }
                 Some(item)
             })
             .collect();
         let next = d["offset"].as_str().unwrap_or("").to_string();
         let has_more = d["has_more"].as_bool().unwrap_or(false) && !next.is_empty();
         Ok((items, next, has_more))
+    }
+
+    /// 纯文字动态（/opus/）详情：正文在 module_content.paragraphs 里
+    pub fn opus_detail_text(&self, id: &str) -> Result<(String, Vec<String>)> {
+        let url = format!(
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail?id={}",
+            id
+        );
+        let d = self.data(&url, REF_VIDEO)?;
+        let mut lines: Vec<String> = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let modules = d["item"]["modules"].as_array().cloned().unwrap_or_default();
+        for m in modules {
+            if m["module_type"].as_str() != Some("MODULE_TYPE_CONTENT") {
+                continue;
+            }
+            let paras = m["module_content"]["paragraphs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for p in paras {
+                let mut line = String::new();
+                for n in p["text"]["nodes"].as_array().cloned().unwrap_or_default() {
+                    if let Some(w) = n["word"]["words"].as_str() {
+                        line.push_str(w);
+                    }
+                }
+                if !line.trim().is_empty() {
+                    lines.push(strip_html(&line));
+                }
+                let pic = &p["pic"];
+                if let Some(u) = pic["url"].as_str().or_else(|| pic["src"].as_str()) {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        Ok((lines.join("\n"), urls))
     }
 
     /// 动态详情接口兜底：取正文与全部图片链接（web 新版接口）
@@ -1810,13 +1867,24 @@ impl Api {
                     .unwrap_or(""),
             );
         }
-        let urls: Vec<String> = major["draw"]["items"]
+        let mut urls: Vec<String> = major["draw"]["items"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .iter()
             .filter_map(|p| p["src"].as_str().map(str::to_string))
             .collect();
+        if text.is_empty() {
+            // 纯文字动态要走 opus 详情接口
+            if let Ok((t, more)) = self.opus_detail_text(id) {
+                text = t;
+                for u in more {
+                    if !urls.contains(&u) {
+                        urls.push(u);
+                    }
+                }
+            }
+        }
         Ok((text, urls))
     }
 
@@ -2175,3 +2243,4 @@ fn find_i64(v: &Value, key: &str) -> Option<i64> {
         _ => None,
     }
 }
+
