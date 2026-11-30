@@ -181,12 +181,39 @@ impl Config {
         cfg
     }
 
+    /// 普通保存：若内存里的登录凭证为空，保留磁盘上已有的值，
+    /// 避免旧进程/陈旧配置把登录态写没。显式登出请用 save_without_credentials。
     pub fn save(&self) -> Result<()> {
+        let mut out = self.clone();
+        if out.sessdata.is_empty() || out.bili_jct.is_empty() || out.dede_user_id.is_empty() {
+            if let Ok(raw) = fs::read_to_string(config_path()) {
+                if let Ok(disk) = toml::from_str::<Config>(&raw) {
+                    if out.sessdata.is_empty() {
+                        out.sessdata = disk.sessdata;
+                    }
+                    if out.bili_jct.is_empty() {
+                        out.bili_jct = disk.bili_jct;
+                    }
+                    if out.dede_user_id.is_empty() {
+                        out.dede_user_id = disk.dede_user_id;
+                    }
+                }
+            }
+        }
+        Self::write_config(&out)
+    }
+
+    /// 显式清空登录凭证（:logout）时使用
+    pub fn save_without_credentials(&self) -> Result<()> {
+        Self::write_config(self)
+    }
+
+    fn write_config(cfg: &Config) -> Result<()> {
         let p = config_path();
         if let Some(dir) = p.parent() {
             fs::create_dir_all(dir).ok();
         }
-        let s = toml::to_string_pretty(self)?;
+        let s = toml::to_string_pretty(cfg)?;
         fs::write(&p, s).with_context(|| format!("写入 {}", p.display()))?;
         #[cfg(unix)]
         {
@@ -216,3 +243,4 @@ impl Config {
         !self.sessdata.is_empty()
     }
 }
+

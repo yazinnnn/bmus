@@ -2418,7 +2418,7 @@ impl App {
                 self.cfg.sessdata.clear();
                 self.cfg.bili_jct.clear();
                 self.cfg.dede_user_id.clear();
-                match self.cfg.save() {
+                match self.cfg.save_without_credentials() {
                     Ok(()) => {
                         self.after_login_change();
                         self.views[2].items.clear();

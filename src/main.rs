@@ -317,7 +317,7 @@ fn main() -> Result<()> {
             cfg.sessdata.clear();
             cfg.bili_jct.clear();
             cfg.dede_user_id.clear();
-            cfg.save()?;
+            cfg.save_without_credentials()?;
             println!("已登出（{} 中的 sessdata/bili_jct/DedeUserID 已清空）", config::config_path().display());
             Ok(())
         }
