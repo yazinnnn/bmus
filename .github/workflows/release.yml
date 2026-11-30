@@ -60,9 +60,53 @@ jobs:
           name: windows
           path: bmus-*.zip
 
+  macos-arm:
+    name: Build macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build
+        run: cargo build --locked --release --target aarch64-apple-darwin
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/bmus dist/
+          cp README.md LICENSE dist/
+          tar -czf "bmus-${VERSION}-macos-arm64.tar.gz" -C dist bmus README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm
+          path: bmus-*.tar.gz
+
+  macos-intel:
+    name: Build macOS x86_64
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Build
+        run: cargo build --locked --release --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/bmus dist/
+          cp README.md LICENSE dist/
+          tar -czf "bmus-${VERSION}-macos-x86_64.tar.gz" -C dist bmus README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel
+          path: bmus-*.tar.gz
+
   release:
     name: Publish release
-    needs: [linux, windows]
+    needs: [linux, windows, macos-arm, macos-intel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -82,8 +126,9 @@ jobs:
             - 弹幕：发送进度改为毫秒、补 rnd、按当前分P取 cid，发送后本地即时回显
             - 配置：普通写盘保留登录凭证，只有显式 logout 才清空；新增 image_preview 配置
 
-            附件：Linux x86_64（glibc 2.28 容器构建）与 Windows x86_64 二进制，均含 README 与 LICENSE；另附源码包。
+            附件：Linux x86_64（glibc 2.28 容器构建）、Windows x86_64（MSVC）、macOS arm64 与 x86_64 二进制，均含 README 与 LICENSE；另附源码包。macOS 运行仍需本机安装 mpv / libmpv（如 brew install mpv）。
           files: |
             dist/bmus-*.tar.gz
             dist/bmus-*.zip
           generate_release_notes: true
+          overwrite_files: true
