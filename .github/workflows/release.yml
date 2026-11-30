@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags:
+      - '0.*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Build Linux (glibc 2.28)
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          source "$HOME/.cargo/env"
+          cargo build --locked --release
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp target/release/bmus dist/
+          cp README.md LICENSE dist/
+          tar -czf "bmus-${VERSION}-linux-x86_64.tar.gz" -C dist bmus README.md LICENSE
+          git archive --format=tar.gz --prefix="bmus-${VERSION}/" -o "bmus-${VERSION}-src.tar.gz" HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: bmus-*.tar.gz
+
+  windows:
+    name: Build Windows (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/bmus.exe dist/
+          Copy-Item README.md,LICENSE dist/
+          Compress-Archive -Path dist/bmus.exe,dist/README.md,dist/LICENSE -DestinationPath "bmus-$version-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: bmus-*.zip
+
+  release:
+    name: Publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            bmus 0.5.0 — cmus 风格的 bilibili 终端播放器，只拉音频。
+
+            相比 0.4.3 的主要变化：
+            - 子进程后端兼容 mpv 0.38+（修复 loadfile 参数导致的 invalid parameter）
+            - 全类型动态：视频 / 图文 / 纯文字 / 转发 / 文章 / 直播，直播房间置顶，offset 正确翻页
+            - 评论与互动：查看视频 / 动态评论及回复，发评论、回复、点赞视频 / 动态 / 评论（手动确认 + 限频）
+            - 图片：原生图形协议优先（Sixel / Kitty / iTerm2），不支持时回退高分四分块字符渲染；多图自动下载；`o` 键用系统看图工具打开原图
+            - 弹幕：发送进度改为毫秒、补 rnd、按当前分P取 cid，发送后本地即时回显
+            - 配置：普通写盘保留登录凭证，只有显式 logout 才清空；新增 image_preview 配置
+
+            附件：Linux x86_64（glibc 2.28 容器构建）与 Windows x86_64 二进制，均含 README 与 LICENSE；另附源码包。
+          files: |
+            dist/bmus-*.tar.gz
+            dist/bmus-*.zip
+          generate_release_notes: true
