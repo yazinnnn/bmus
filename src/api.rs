@@ -1669,13 +1669,26 @@ impl Api {
     }
 
     /// 关注动态的全部类型。返回（条目, 下一页 offset, 是否还有更多）。
-    /// B 站这个接口的 `page` 参数无效，翻页必须用上一次响应的 `offset`。
     pub fn dynamic_items(&self, offset: &str) -> Result<(Vec<DynItem>, String, bool)> {
         let url = format!(
             "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=all&page=1&offset={}",
             offset
         );
         let d = self.data(&url, REF_VIDEO)?;
+        Ok(self.dyn_list_from(&d))
+    }
+
+    /// UP 主空间动态（UP 视图下半部分用）
+    pub fn space_dynamics(&self, mid: i64, offset: &str) -> Result<(Vec<DynItem>, String, bool)> {
+        let url = format!(
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid={}&offset={}",
+            mid, offset
+        );
+        let d = self.data(&url, REF_VIDEO)?;
+        Ok(self.dyn_list_from(&d))
+    }
+
+    fn dyn_list_from(&self, d: &Value) -> (Vec<DynItem>, String, bool) {
         let items = d["items"]
             .as_array()
             .cloned()
@@ -1804,7 +1817,7 @@ impl Api {
             .collect();
         let next = d["offset"].as_str().unwrap_or("").to_string();
         let has_more = d["has_more"].as_bool().unwrap_or(false) && !next.is_empty();
-        Ok((items, next, has_more))
+        (items, next, has_more)
     }
 
     /// 纯文字动态（/opus/）详情：正文在 module_content.paragraphs 里

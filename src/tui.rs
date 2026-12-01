@@ -114,6 +114,8 @@ pub enum Job {
     DynImages { key: String, urls: Vec<String> },
     /// 把当前动态的图片保存到缓存并用系统看图工具打开
     OpenImages { urls: Vec<String> },
+    /// UP 空间动态
+    UpDynamics { mid: i64, offset: String },
 }
 
 pub enum JobOut {
@@ -130,6 +132,7 @@ pub enum JobOut {
     DynamicAll { items: Vec<DynItem>, lives: Vec<Track>, next_offset: String, has_more: bool, err: Option<String> },
     Comments { items: Vec<Comment>, has_more: bool, ctx: CommentCtx, root: Option<i64>, err: Option<String> },
     DynImages { key: String, images: Vec<Vec<u8>>, err: Option<String> },
+    UpDynamics { mid: i64, items: Vec<DynItem>, next_offset: String, has_more: bool, append: bool, err: Option<String> },
     Rank { list: Vec<(String, i64, i64)>, own: Option<(String, i64, i64)> },
 }
 
@@ -373,6 +376,19 @@ fn worker(cfg: crate::config::Config, rx: std::sync::mpsc::Receiver<Job>, tx: st
                 };
                 let _ = tx.send(JobOut::Note(out));
             }
+            Job::UpDynamics { mid, offset } => {
+                let append = !offset.is_empty();
+                let out = match api.space_dynamics(mid, &offset) {
+                    Ok((items, next_offset, has_more)) => JobOut::UpDynamics {
+                        mid, items, next_offset, has_more, append, err: None,
+                    },
+                    Err(e) => JobOut::UpDynamics {
+                        mid, items: vec![], next_offset: offset, has_more: false, append,
+                        err: Some(format!("{}", e)),
+                    },
+                };
+                let _ = tx.send(out);
+            }
         }
     }
 }
@@ -590,6 +606,14 @@ pub struct App {
     recovering: bool,
     /// 离开图形视图后需要强制清屏，避免 Sixel/Kitty 残留
     need_clear: bool,
+    /// UP 视图下半部分的动态列表
+    up_dyn: Vec<Entry>,
+    up_dyn_sel: usize,
+    up_dyn_offset: usize,
+    up_dyn_next: String,
+    up_dyn_has_more: bool,
+    up_dyn_focus: bool,
+    up_dyn_mid: i64,
     /// 评论区当前目标与分页
     cmt_ctx: Option<CommentCtx>,
     cmt_root: Option<i64>,
@@ -692,6 +716,13 @@ impl App {
             recover_at: None,
             recovering: false,
             need_clear: false,
+            up_dyn: Vec::new(),
+            up_dyn_sel: 0,
+            up_dyn_offset: 0,
+            up_dyn_next: String::new(),
+            up_dyn_has_more: true,
+            up_dyn_focus: false,
+            up_dyn_mid: 0,
             cmt_ctx: None,
             cmt_root: None,
             cmt_parent: None,
@@ -1520,7 +1551,19 @@ impl App {
                 }
             }
             ViewKind::Queue => self.sync_queue_view(),
-            ViewKind::Space => self.status = "用 :up / :seasons / :season 重新载入".into(),
+            ViewKind::Space => {
+                if self.up_dyn_focus && self.up_dyn_mid > 0 {
+                    self.up_dyn_next.clear();
+                    self.up_dyn_has_more = true;
+                    self.status = "重新加载 UP 动态…".into();
+                    let _ = self.job_tx.send(Job::UpDynamics {
+                        mid: self.up_dyn_mid,
+                        offset: String::new(),
+                    });
+                } else {
+                    self.status = "用 :up / :seasons / :season 重新载入".into();
+                }
+            }
             ViewKind::Dynamic => self.load_dynamic(),
             ViewKind::Danmaku => {
                 self.status = "弹幕视图：:say 发弹幕 / :rank 看高能榜 / Enter 跳到该时间点".into()
@@ -1569,6 +1612,9 @@ impl App {
 
     fn selected_entry(&self) -> Option<Entry> {
         let v = &self.views[self.view_idx];
+        if v.kind == ViewKind::Space && self.up_dyn_focus {
+            return self.up_dyn.get(self.up_dyn_sel).cloned();
+        }
         v.items.get(v.sel).cloned()
     }
 
@@ -2022,6 +2068,23 @@ impl App {
                         }
                     }
                 }
+                JobOut::UpDynamics { mid, items, next_offset, has_more, append, err } => {
+                    if self.up_dyn_mid == mid {
+                        self.up_dyn_next = next_offset;
+                        self.up_dyn_has_more = has_more;
+                        if let Some(e) = err {
+                            self.status = format!("UP 动态加载失败: {}", e);
+                        } else {
+                            if !append {
+                                self.up_dyn.clear();
+                                self.up_dyn_sel = 0;
+                                self.up_dyn_offset = 0;
+                            }
+                            self.up_dyn.extend(items.into_iter().map(Entry::Dyn));
+                            self.status = format!("UP 动态 {} 条（Tab 切换上下）", self.up_dyn.len());
+                        }
+                    }
+                }
                 JobOut::Rank { list, own } => {
                     let room = self
                         .current
@@ -2147,6 +2210,22 @@ impl App {
             self.load_comments_page();
             return;
         }
+        if kind == ViewKind::Space && self.up_dyn_focus {
+            if !self.up_dyn_has_more {
+                self.status = "UP 动态没有下一页了".into();
+                return;
+            }
+            if self.up_dyn_next.is_empty() {
+                self.status = "UP 动态还在加载，稍等".into();
+                return;
+            }
+            self.status = "加载 UP 动态下一页…".into();
+            let _ = self.job_tx.send(Job::UpDynamics {
+                mid: self.up_dyn_mid,
+                offset: self.up_dyn_next.clone(),
+            });
+            return;
+        }
         if kind == ViewKind::Dynamic {
             let v = &mut self.views[self.view_idx];
             if !v.has_more {
@@ -2237,6 +2316,15 @@ impl App {
         if ok_videos {
             self.status = format!("UP {}（{}）：投稿 {} 条，合集 {}，播放列表 {}", mid, name, videos_n, sn, rn);
         }
+        self.up_dyn.clear();
+        self.up_dyn_sel = 0;
+        self.up_dyn_offset = 0;
+        self.up_dyn_next.clear();
+        self.up_dyn_has_more = true;
+        self.up_dyn_focus = false;
+        self.up_dyn_mid = mid;
+        let _ = self.job_tx.send(Job::UpDynamics { mid, offset: String::new() });
+
         let n = items.len();
         self.push_browse(
             format!("UP·{}（{}）· 投稿 + 合集/播放列表", name, n),
@@ -2292,6 +2380,13 @@ impl App {
                 _ => None,
             },
             ViewKind::Dynamic => match self.selected_entry() {
+                Some(Entry::Dyn(d)) => Some((
+                    format!("动态 @{} · {}", d.author, fit(&d.text, 20)),
+                    LikeTarget::Dyn(d.id.clone()),
+                )),
+                _ => None,
+            },
+            ViewKind::Space if self.up_dyn_focus => match self.selected_entry() {
                 Some(Entry::Dyn(d)) => Some((
                     format!("动态 @{} · {}", d.author, fit(&d.text, 20)),
                     LikeTarget::Dyn(d.id.clone()),
@@ -2611,7 +2706,10 @@ impl App {
             }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Esc => {
-                if self.views[self.view_idx].kind == ViewKind::Comment && self.cmt_root.is_some() {
+                if self.views[self.view_idx].kind == ViewKind::Space && self.up_dyn_focus {
+                    self.up_dyn_focus = false;
+                    self.status = "焦点：UP 投稿/合集（上方）".into();
+                } else if self.views[self.view_idx].kind == ViewKind::Comment && self.cmt_root.is_some() {
                     self.back_to_comment_root();
                 } else if !self.pop_browse() {
                     self.status = "已在顶层".into();
@@ -2658,7 +2756,18 @@ impl App {
                     ImageMode::Chars => "图片预览：字符四分块（重新进入动态评论生效）".into(),
                 };
             }
-            KeyCode::Tab => self.view_idx = (self.view_idx + 1) % self.views.len(),
+            KeyCode::Tab => {
+                if self.views[self.view_idx].kind == ViewKind::Space {
+                    self.up_dyn_focus = !self.up_dyn_focus;
+                    self.status = if self.up_dyn_focus {
+                        "焦点：UP 动态（下方）".into()
+                    } else {
+                        "焦点：UP 投稿/合集（上方）".into()
+                    };
+                } else {
+                    self.view_idx = (self.view_idx + 1) % self.views.len();
+                }
+            }
             KeyCode::BackTab => self.view_idx = (self.view_idx + self.views.len() - 1) % self.views.len(),
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
@@ -2667,6 +2776,8 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => {
                 if self.views[self.view_idx].kind == ViewKind::Danmaku {
                     self.dm_sel = 0;
+                } else if self.views[self.view_idx].kind == ViewKind::Space && self.up_dyn_focus {
+                    self.up_dyn_sel = 0;
                 } else {
                     self.views[self.view_idx].sel = 0;
                 }
@@ -2674,6 +2785,8 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => {
                 if self.views[self.view_idx].kind == ViewKind::Danmaku {
                     self.dm_sel = self.dm_visible().len().saturating_sub(1);
+                } else if self.views[self.view_idx].kind == ViewKind::Space && self.up_dyn_focus {
+                    self.up_dyn_sel = self.up_dyn.len().saturating_sub(1);
                 } else {
                     let len = self.views[self.view_idx].items.len();
                     self.views[self.view_idx].sel = len.saturating_sub(1);
@@ -2694,7 +2807,9 @@ impl App {
                 self.status = "队列已清空".into();
             }
             KeyCode::Char('c') => {
-                if self.views[self.view_idx].kind == ViewKind::Dynamic {
+                if self.views[self.view_idx].kind == ViewKind::Dynamic
+                    || (self.views[self.view_idx].kind == ViewKind::Space && self.up_dyn_focus)
+                {
                     match self.selected_entry() {
                         Some(Entry::Dyn(d)) => self.open_dyn_comments(&d),
                         _ => self.status = "选中一条动态后按 c 看评论".into(),
@@ -2890,6 +3005,14 @@ impl App {
                 return;
             }
             self.dm_sel = (self.dm_sel as isize + delta).clamp(0, n as isize - 1) as usize;
+            return;
+        }
+        if self.views[self.view_idx].kind == ViewKind::Space && self.up_dyn_focus {
+            if self.up_dyn.is_empty() {
+                return;
+            }
+            let n = self.up_dyn.len();
+            self.up_dyn_sel = (self.up_dyn_sel as isize + delta).clamp(0, n as isize - 1) as usize;
             return;
         }
         let v = &mut self.views[self.view_idx];
@@ -3144,67 +3267,62 @@ impl App {
         } else {
             cols[1]
         };
-        let v = &mut self.views[self.view_idx];
-        let inner_h = list_area.height.saturating_sub(2) as usize;
-        if v.sel < v.offset {
-            v.offset = v.sel;
-        }
-        if inner_h > 0 && v.sel >= v.offset + inner_h {
-            v.offset = v.sel + 1 - inner_h;
-        }
-        let depth = if v.stack.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", v.stack.len())
-        };
-        let title = if v.hint.is_empty() {
-            format!(" {}{} ({}) ", v.name, depth, v.items.len())
-        } else {
-            format!(" {}{} ({}) · {} ", v.name, depth, v.items.len(), v.hint)
-        };
-
-        let width = list_area.width.saturating_sub(4) as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        if v.items.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  (空)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-        for (i, e) in v.items.iter().enumerate().skip(v.offset).take(inner_h) {
-            let cur = i == v.sel;
-            let time = if e.duration() > 0 {
-                fmt_time(e.duration())
-            } else {
-                "--:--".into()
+        // UP 视图：上半部分保持原内容，下半部分是空间动态，Tab 切换焦点
+        if self.views[self.view_idx].kind == ViewKind::Space {
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(list_area);
+            let (name, hint, count, depth) = {
+                let v = &self.views[self.view_idx];
+                let depth = if v.stack.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", v.stack.len())
+                };
+                (v.name, v.hint.clone(), v.items.len(), depth)
             };
-            let time_w = 6;
-            let sub_w = 14.min(width / 4);
-            let title_w = width.saturating_sub(sub_w + time_w + 7);
-            let row = format!(
-                "{}{} {} {} {}",
-                if cur { "▶ " } else { "  " },
-                e.icon(),
-                fit(&e.title(), title_w),
-                fit(&e.sub(), sub_w),
-                time
+            let top_title = if hint.is_empty() {
+                format!(" {}{} ({}) · Tab 切换焦点 ", name, depth, count)
+            } else {
+                format!(" {}{} ({}) · {} · Tab 切换焦点 ", name, depth, count, hint)
+            };
+            {
+                let v = &mut self.views[self.view_idx];
+                render_entry_list(
+                    f, parts[0], top_title, &v.items, &mut v.sel, &mut v.offset,
+                    !self.up_dyn_focus,
+                );
+            }
+            let bottom_title = format!(
+                " 动态 ({}) · {} · Tab 切到上方 ",
+                self.up_dyn.len(),
+                if self.up_dyn_has_more { "> 翻页" } else { "已到底" }
             );
-            let style = if cur {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(e.color())
-            };
-            lines.push(Line::from(Span::styled(row, style)));
+            render_entry_list(
+                f, parts[1], bottom_title, &self.up_dyn,
+                &mut self.up_dyn_sel, &mut self.up_dyn_offset, self.up_dyn_focus,
+            );
+            return;
         }
-        f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray))
-                    .title(Span::styled(title, Style::default().fg(Color::Gray))),
-            ),
-            list_area,
-        );
+
+        let (depth, title, items_len) = {
+            let v = &self.views[self.view_idx];
+            let depth = if v.stack.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", v.stack.len())
+            };
+            let title = if v.hint.is_empty() {
+                format!(" {}{} ({}) ", v.name, depth, v.items.len())
+            } else {
+                format!(" {}{} ({}) · {} ", v.name, depth, v.items.len(), v.hint)
+            };
+            (depth, title, v.items.len())
+        };
+        let _ = (depth, items_len);
+        let v = &mut self.views[self.view_idx];
+        render_entry_list(f, list_area, title, &v.items, &mut v.sel, &mut v.offset, true);
     }
 
     fn draw_danmaku(&mut self, f: &mut Frame, area: Rect) {
@@ -3506,6 +3624,71 @@ impl App {
             popup,
         );
     }
+}
+
+/// 渲染一个可滚动条目列表（UP 视图上下分栏也复用它）
+fn render_entry_list(
+    f: &mut Frame,
+    area: Rect,
+    title: String,
+    items: &[Entry],
+    sel: &mut usize,
+    offset: &mut usize,
+    focused: bool,
+) {
+    let inner_h = area.height.saturating_sub(2) as usize;
+    if *sel < *offset {
+        *offset = *sel;
+    }
+    if inner_h > 0 && *sel >= *offset + inner_h {
+        *offset = *sel + 1 - inner_h;
+    }
+    let width = area.width.saturating_sub(4) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (空)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (i, e) in items.iter().enumerate().skip(*offset).take(inner_h) {
+        let cur = i == *sel;
+        let time = if e.duration() > 0 {
+            fmt_time(e.duration())
+        } else {
+            "--:--".into()
+        };
+        let time_w = 6;
+        let sub_w = 14.min(width / 4);
+        let title_w = width.saturating_sub(sub_w + time_w + 7);
+        let row = format!(
+            "{}{} {} {} {}",
+            if cur { "▶ " } else { "  " },
+            e.icon(),
+            fit(&e.title(), title_w),
+            fit(&e.sub(), sub_w),
+            time
+        );
+        let style = if cur {
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(e.color())
+        };
+        lines.push(Line::from(Span::styled(row, style)));
+    }
+    let border = if focused { Color::Cyan } else { Color::DarkGray };
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border))
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(if focused { Color::Cyan } else { Color::Gray }),
+                )),
+        ),
+        area,
+    );
 }
 
 /// 丢掉没有 bvid 也没有直播间的条目（课程/番剧/已失效视频），避免翻页后点开报 -400
