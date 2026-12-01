@@ -1927,7 +1927,7 @@ impl Api {
             ctype, oid, root, page
         );
         let d = self.data(&url, REF_VIDEO)?;
-        Ok(d["data"]["replies"]
+        Ok(d["replies"]
             .as_array()
             .cloned()
             .unwrap_or_default()

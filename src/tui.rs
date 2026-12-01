@@ -413,7 +413,14 @@ impl Entry {
                 let head = if d.text.is_empty() { d.title.clone() } else { d.text.clone() };
                 format!("[{}] {} · {}", d.kind, d.author, head)
             }
-            Entry::Comment(c) => format!("{}：{}", c.user, c.text),
+            Entry::Comment(c) => {
+                let tag = if c.replies.is_empty() {
+                    String::new()
+                } else {
+                    format!("↳{} ", c.replies.len())
+                };
+                format!("{}{}：{}", tag, c.user, c.text)
+            }
         }
     }
 
@@ -460,12 +467,7 @@ impl Entry {
             }
             Entry::Comment(c) => {
                 let tag = if c.liked { "已赞" } else { "赞" };
-                let more = if c.replies.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · ↳{}", c.replies.len())
-                };
-                format!("{} · {}{} · {} · #{}{}", c.time, tag, c.like, c.floor, c.rpid, more)
+                format!("{} · {}{} · {}", c.time, tag, c.like, c.floor)
             }
         }
     }
