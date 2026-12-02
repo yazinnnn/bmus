@@ -116,7 +116,13 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           body: |
-            bmus 0.5.0 — cmus 风格的 bilibili 终端播放器，只拉音频。
+            bmus 0.5.1 — cmus 风格的 bilibili 终端播放器，只拉音频。
+
+            0.5.1 修复：
+            - 修复自动切歌：EOF 改由 end-file 事件判定（eof-reached 在结束后不可用），多分P自动切换 / 列表循环 / 列表随机恢复工作
+            - 修复评论回复列表为空的路径错误
+            - UP 视图新增空间动态下半栏（Tab 切换上下焦点）
+            - 配置写盘保留登录凭证，避免替换二进制时丢失登录态
 
             相比 0.4.3 的主要变化：
             - 子进程后端兼容 mpv 0.38+（修复 loadfile 参数导致的 invalid parameter）
