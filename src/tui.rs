@@ -194,7 +194,7 @@ fn worker(cfg: crate::config::Config, rx: std::sync::mpsc::Receiver<Job>, tx: st
                             }
                         },
                         ViewKind::Dynamic => api.dynamic_videos(page)?,
-                        ViewKind::Popular | ViewKind::Queue | ViewKind::Danmaku | ViewKind::Comment => anyhow::bail!("该视图不支持翻页"),
+                        ViewKind::Popular | ViewKind::Queue | ViewKind::Danmaku | ViewKind::Comment | ViewKind::DanmakuWall => anyhow::bail!("该视图不支持翻页"),
                     })
                 })();
                 let mut r = r;
@@ -404,6 +404,7 @@ pub enum ViewKind {
     Dynamic,
     Danmaku,
     Comment,
+    DanmakuWall,
 }
 
 #[derive(Clone, Debug)]
@@ -585,6 +586,8 @@ pub struct App {
     job_rx: std::sync::mpsc::Receiver<JobOut>,
     /// 弹幕：当前轨道收到的行（视频按进度过滤显示，直播实时）
     dm: Vec<DmLine>,
+    /// 弹幕墙预计算的轨道项
+    wall: Vec<crate::danmaku::WallItem>,
     dm_sel: usize,
     dm_offset: usize,
     dm_rx: Option<std::sync::mpsc::Receiver<DmEvent>>,
@@ -679,6 +682,7 @@ impl App {
                 View { name: "动态", kind: ViewKind::Dynamic, items: vec![], sel: 0, offset: 0, hint: "关注 UP 的更新与直播（需登录）".into(), keyword: String::new(), stack: vec![], page: 1, source_id: 0, source_kind: 0, source_mid: 0, pending_page: 0, has_more: true },
                 View { name: "弹幕", kind: ViewKind::Danmaku, items: vec![], sel: 0, offset: 0, hint: "按 8 查看；:say <文本> 给当前视频/直播发弹幕；:rank 看高能榜".into(), keyword: String::new(), stack: vec![], page: 1, source_id: 0, source_kind: 0, source_mid: 0, pending_page: 0, has_more: true },
                 View { name: "评论", kind: ViewKind::Comment, items: vec![], sel: 0, offset: 0, hint: "9 打开当前视频评论；动态视图 Enter 看非视频动态评论；:cmt 发评论".into(), keyword: String::new(), stack: vec![], page: 1, source_id: 0, source_kind: 0, source_mid: 0, pending_page: 0, has_more: true },
+                View { name: "弹幕墙", kind: ViewKind::DanmakuWall, items: vec![], sel: 0, offset: 0, hint: "m 打开；弹幕按真实时间轴滚动".into(), keyword: String::new(), stack: vec![], page: 1, source_id: 0, source_kind: 0, source_mid: 0, pending_page: 0, has_more: true },
             ],
             view_idx: 1,
             queue: VecDeque::new(),
@@ -704,6 +708,7 @@ impl App {
             job_tx,
             job_rx,
             dm: Vec::new(),
+            wall: Vec::new(),
             dm_sel: 0,
             dm_offset: 0,
             dm_rx: None,
@@ -920,6 +925,7 @@ impl App {
     fn start_dm(&mut self, t: &Track) {
         self.stop_dm();
         self.dm.clear();
+        self.wall.clear();
         self.dm_sel = 0;
         self.dm_offset = 0;
         self.dm_note.clear();
@@ -1043,6 +1049,7 @@ impl App {
             let cut = self.dm.len() - 3000;
             self.dm.drain(0..cut);
         }
+        self.wall = crate::danmaku::build_wall_items(&self.dm);
         // 正在看弹幕页且开了自动跟屏，才跟随到底部
         if self.dm_follow && self.views[self.view_idx].kind == ViewKind::Danmaku {
             let n = self.dm_visible().len();
@@ -1575,6 +1582,9 @@ impl App {
                 Some(ctx) => self.open_comments(ctx),
                 None => self.open_current_comments(),
             },
+            ViewKind::DanmakuWall => {
+                self.status = "弹幕墙：m 打开；弹幕按真实时间轴滚动（f 无关）".into()
+            }
         }
     }
 
@@ -1992,6 +2002,7 @@ impl App {
                         color: 0xFF_FF_FF,
                         mode: 1,
                         kind: DmKind::Danmu,
+                        font_size: 25,
                     });
                     if self.views[self.view_idx].kind == ViewKind::Danmaku && self.dm_follow {
                         let n = self.dm_visible().len();
@@ -2127,6 +2138,7 @@ impl App {
                             color: 0xFF_D7_00,
                             mode: 2,
                             kind: DmKind::Rank,
+                            font_size: 25,
                         });
                     }
                     let tail = match own {
@@ -2858,6 +2870,7 @@ impl App {
                 self.status = "已停止".into();
             }
             KeyCode::Char('8') => self.view_idx = 7,
+            KeyCode::Char('m') => self.view_idx = 9,
             KeyCode::Char('t') => {
                 let cur = self.view_idx;
                 self.view_idx = 7;
@@ -3114,7 +3127,11 @@ impl App {
             .split(area);
 
         self.draw_now_playing(f, chunks[0]);
-        self.draw_body(f, chunks[1]);
+        if self.views[self.view_idx].kind == ViewKind::DanmakuWall {
+            self.draw_danmaku_wall(f, chunks[1]);
+        } else {
+            self.draw_body(f, chunks[1]);
+        }
         self.draw_gauge(f, chunks[2]);
         self.draw_status(f, chunks[3]);
         if let Some((label, buf)) = &self.input {
@@ -3453,6 +3470,86 @@ impl App {
             ),
             area,
         );
+    }
+
+    /// 真·弹幕墙：按播放进度把弹幕画到真实时间轴位置，直接写终端 cell
+    fn draw_danmaku_wall(&self, f: &mut Frame, area: Rect) {
+        f.render_widget(Clear, area);
+        let border = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(Span::styled(
+                format!(" 弹幕墙 · {} 条 · 滚动/顶部/底部/逆向 ", self.wall.len()),
+                Style::default().fg(Color::Cyan),
+            ));
+        let inner = border.inner(area);
+        f.render_widget(border, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        if self.wall.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    if self.current.is_some() {
+                        "  (等待弹幕…)"
+                    } else {
+                        "  (先播放视频/直播)"
+                    },
+                    Style::default().fg(Color::DarkGray),
+                )),
+                inner,
+            );
+            return;
+        }
+        let pos = self.player.snapshot().pos;
+        let buf = f.buffer_mut();
+        // 每格前景/背景单独写；用 lane % height 适配终端行数
+        let rows = inner.height as usize;
+        for item in &self.wall {
+            if pos < item.at || pos >= item.end {
+                continue;
+            }
+            let life = item.end - item.at;
+            let progress = ((pos - item.at) / life).clamp(0.0, 1.0);
+            let tw = unicode_width::UnicodeWidthStr::width(item.text.as_str()).max(1) as i32;
+            let lane = item.lane % rows.max(1);
+            let y = match item.mode {
+                5 => inner.y + lane as u16,                       // 顶部
+                4 => inner.bottom() - 1 - lane as u16,            // 底部
+                _ => inner.y + lane as u16,                       // 滚动/逆向
+            };
+            if y >= inner.bottom() {
+                continue;
+            }
+            let left = match item.mode {
+                5 | 4 => inner.x as i32 + ((inner.width as i32 - tw) / 2).max(0), // 居中
+                6 => inner.x as i32 - tw + (progress * (inner.width as f64 + tw as f64)) as i32, // 逆向：左→右
+                _ => inner.right() as i32 - (progress * (inner.width as f64 + tw as f64)) as i32, // 滚动：右→左
+            };
+            let color = if item.color == 0 || item.color == 0xFF_FF_FF {
+                Color::Gray
+            } else {
+                Color::Rgb(
+                    ((item.color >> 16) & 0xFF) as u8,
+                    ((item.color >> 8) & 0xFF) as u8,
+                    (item.color & 0xFF) as u8,
+                )
+            };
+            let modifier = match item.font_size {
+                n if n >= 36 => Modifier::BOLD,
+                n if n <= 18 => Modifier::DIM,
+                _ => Modifier::empty(),
+            };
+            for (i, ch) in item.text.chars().enumerate() {
+                let cx = left + i as i32;
+                if cx < inner.x as i32 || cx >= inner.right() as i32 {
+                    continue;
+                }
+                let cell = buf.get_mut(cx as u16, y);
+                cell.set_char(ch).set_fg(color);
+                cell.modifier = modifier;
+            }
+        }
     }
 
     fn draw_confirm_dialog(&self, f: &mut Frame, title: &str, text: &str, label: &str, verb: &str) {

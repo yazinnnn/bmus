@@ -30,6 +30,8 @@ pub struct DmLine {
     pub color: u32,
     pub mode: u8,
     pub kind: DmKind,
+    /// 字号：18 小 / 25 标准 / 36 大（终端里用 DIM / 普通 / BOLD 近似）
+    pub font_size: u32,
 }
 
 impl DmLine {
@@ -41,8 +43,87 @@ impl DmLine {
             color,
             mode,
             kind,
+            font_size: 25,
         }
     }
+}
+
+/// 弹幕墙上的一条弹幕：已分配轨道与生命周期
+#[derive(Debug, Clone)]
+pub struct WallItem {
+    pub at: f64,
+    pub end: f64,
+    pub lane: usize,
+    pub text: String,
+    pub color: u32,
+    pub mode: u8,
+    pub font_size: u32,
+}
+
+/// 把弹幕行转成带轨道的弹幕墙项。
+/// mode: 1/2/3 滚动、4 底部、5 顶部、6 逆向、7/8/9 高级（降级为滚动）。
+pub fn build_wall_items(lines: &[DmLine]) -> Vec<WallItem> {
+    const VW: f64 = 80.0;          // 虚拟宽度，速度与终端尺寸解耦
+    const SCROLL_SPEED: f64 = 12.0; // cells/sec
+    const STATIC_LIFE: f64 = 4.0;   // 顶部/底部停留秒数
+    const MAX_LANES: usize = 32;
+
+    // 0 滚动 1 顶部 2 底部 3 逆向
+    let mut groups: [Vec<WallItem>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for l in lines {
+        let w = unicode_width::UnicodeWidthStr::width(l.text.as_str()).max(1) as f64 + 2.0;
+        let (g, life) = match l.mode {
+            5 => (1, STATIC_LIFE),
+            4 => (2, STATIC_LIFE),
+            6 => (3, (VW + w) / SCROLL_SPEED),
+            _ => (0, (VW + w) / SCROLL_SPEED),
+        };
+        groups[g].push(WallItem {
+            at: l.at,
+            end: l.at + life,
+            lane: 0,
+            text: l.text.clone(),
+            color: l.color,
+            mode: l.mode,
+            font_size: l.font_size,
+        });
+    }
+    for g in &mut groups {
+        g.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+        let mut ends: Vec<f64> = Vec::new();
+        for item in g.iter_mut() {
+            let free = ends.iter().enumerate().take(MAX_LANES).find(|(_, e)| **e <= item.at);
+            let lane = match free {
+                Some((i, _)) => {
+                    ends[i] = item.end;
+                    i
+                }
+                None if ends.len() < MAX_LANES => {
+                    // 还有空余轨道：新开一条，避免重叠
+                    ends.push(item.end);
+                    ends.len() - 1
+                }
+                None => {
+                    // 轨道用满：复用最早结束的（轻微重叠好过不显示）
+                    let i = ends
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    ends[i] = item.end;
+                    i
+                }
+            };
+            item.lane = lane;
+        }
+    }
+    let mut out = Vec::new();
+    for g in groups {
+        out.extend(g);
+    }
+    out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    out
 }
 
 pub enum DmEvent {
@@ -130,13 +211,16 @@ pub fn parse_video_xml(xml: &str) -> Vec<DmLine> {
         let fields: Vec<&str> = attr.split(',').collect();
         let at: f64 = fields.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
         let mode: u8 = fields.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let font_size: u32 = fields.get(2).and_then(|s| s.parse().ok()).unwrap_or(25);
         let color: u32 = fields.get(3).and_then(|s| s.parse().ok()).unwrap_or(0xFFFFFF);
         let text = unescape(body);
         if text.trim().is_empty() {
             continue;
         }
         // 视频弹幕没有用户名，B 站 XML 里也没有；用空串占位
-        out.push(DmLine::new(at, "", &text, color, mode, DmKind::Danmu));
+        let mut line = DmLine::new(at, "", &text, color, mode, DmKind::Danmu);
+        line.font_size = font_size;
+        out.push(line);
     }
     out
 }
@@ -454,3 +538,35 @@ fn parse_json(v: &Value, out: &mut Vec<DmLine>) {
     }
 }
 
+
+#[cfg(test)]
+mod wall_tests {
+    use super::*;
+    #[test]
+    fn wall_assigns_lanes_and_modes() {
+        let mut lines = Vec::new();
+        for i in 0..20 {
+            let mut l = DmLine::new(i as f64 * 0.5, "", &format!("弹幕{}", i), 0xFFFFFF, 1, DmKind::Danmu);
+            l.font_size = 25;
+            lines.push(l);
+        }
+        lines.push(DmLine::new(1.0, "", "顶部", 0xFF0000, 5, DmKind::Danmu));
+        lines.push(DmLine::new(1.0, "", "底部", 0x00FF00, 4, DmKind::Danmu));
+        lines.push(DmLine::new(1.0, "", "逆向", 0x0000FF, 6, DmKind::Danmu));
+        let items = build_wall_items(&lines);
+        assert_eq!(items.len(), 23);
+        assert!(items.iter().any(|x| x.mode == 5));
+        assert!(items.iter().any(|x| x.mode == 4));
+        assert!(items.iter().any(|x| x.mode == 6));
+        // 同轨道的滚动弹幕不应时间重叠
+        let mut scroll: Vec<&WallItem> = items.iter().filter(|x| x.mode == 1).collect();
+        scroll.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap());
+        let mut last_by_lane = std::collections::HashMap::new();
+        for it in scroll {
+            if let Some(last) = last_by_lane.get(&it.lane) {
+                assert!(it.at >= *last, "lane overlap");
+            }
+            last_by_lane.insert(it.lane, it.end);
+        }
+    }
+}
