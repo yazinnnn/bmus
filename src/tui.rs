@@ -592,6 +592,9 @@ pub struct App {
     wall_live_clock: Option<std::time::Instant>,
     /// 弹幕墙实际视口（列、行），由渲染帧更新，供轨道分配用
     wall_view: (u16, u16),
+    /// wall 需要重建（有新弹幕到达），配合节流避免每帧全量重排
+    wall_dirty: bool,
+    wall_rebuilt_at: std::time::Instant,
     dm_sel: usize,
     dm_offset: usize,
     dm_rx: Option<std::sync::mpsc::Receiver<DmEvent>>,
@@ -715,6 +718,8 @@ impl App {
             wall: Vec::new(),
             wall_live_clock: None,
             wall_view: (120, 24),
+            wall_dirty: false,
+            wall_rebuilt_at: std::time::Instant::now(),
             dm_sel: 0,
             dm_offset: 0,
             dm_rx: None,
@@ -808,9 +813,16 @@ impl App {
                 self.need_clear = false;
                 terminal.clear()?;
             }
-            terminal.draw(|f| self.draw(f))?;
+            // 先更新播放位置，让本帧渲染用最新 pos（滚动更跟手）
             self.player.tick();
-            if event::poll(Duration::from_millis(150))? {
+
+            // 弹幕墙需要高刷新率；其它视图保持低频省电
+            let poll_ms = if self.views[self.view_idx].kind == ViewKind::DanmakuWall {
+                16
+            } else {
+                150
+            };
+            if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
                     Event::Key(k) => self.on_key(k)?,
                     Event::Mouse(m) => self.on_mouse(m),
@@ -823,6 +835,7 @@ impl App {
             self.tick_report();
             self.check_dl();
             self.check_eof();
+            terminal.draw(|f| self.draw(f))?;
             if self.should_quit {
                 return Ok(());
             }
@@ -1067,8 +1080,15 @@ impl App {
             let cut = self.dm.len() - 3000;
             self.dm.drain(0..cut);
         }
-        let (wv, wh) = self.wall_view;
-        self.wall = crate::danmaku::build_wall_items(&self.dm, wh as usize, wv as f64);
+        self.wall_dirty = true;
+        // 视频弹幕一次性到齐，立即重建；直播弹幕持续到达，节流重排避免每帧卡
+        let live = self.wall_live_clock.is_some();
+        if !live || self.wall_rebuilt_at.elapsed() >= Duration::from_millis(80) {
+            let (wv, wh) = self.wall_view;
+            self.wall = crate::danmaku::build_wall_items(&self.dm, wh as usize, wv as f64);
+            self.wall_dirty = false;
+            self.wall_rebuilt_at = std::time::Instant::now();
+        }
         // 正在看弹幕页且开了自动跟屏，才跟随到底部
         if self.dm_follow && self.views[self.view_idx].kind == ViewKind::Danmaku {
             let n = self.dm_visible().len();
@@ -3493,6 +3513,13 @@ impl App {
 
     /// 真·弹幕墙：按播放进度把弹幕画到真实时间轴位置，直接写终端 cell
     fn draw_danmaku_wall(&mut self, f: &mut Frame, area: Rect) {
+        // 节流窗口内累积的新弹幕在这里补建（渲染帧本身是 &mut）
+        if self.wall_dirty && self.wall_rebuilt_at.elapsed() >= Duration::from_millis(80) {
+            let (wv, wh) = self.wall_view;
+            self.wall = crate::danmaku::build_wall_items(&self.dm, wh as usize, wv as f64);
+            self.wall_dirty = false;
+            self.wall_rebuilt_at = std::time::Instant::now();
+        }
         f.render_widget(Clear, area);
         let border = Block::default()
             .borders(Borders::ALL)
@@ -3529,7 +3556,11 @@ impl App {
         // 视口尺寸回传给轨道分配（下一批弹幕用）
         self.wall_view = (inner.width, inner.height);
         for item in &self.wall {
-            if pos < item.at || pos >= item.end {
+            // wall 按 at 升序：at 超过当前时间后，后面的都不用看了
+            if item.at > pos {
+                break;
+            }
+            if pos >= item.end {
                 continue;
             }
             let life = item.end - item.at;
