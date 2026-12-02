@@ -605,6 +605,8 @@ pub struct App {
     /// wall 需要重建（有新弹幕到达），配合节流避免每帧全量重排
     wall_dirty: bool,
     wall_rebuilt_at: std::time::Instant,
+    /// 上次绘制时刻：弹幕墙按 30fps 绘制，让 30 cells/s 的滚动每帧恰好走 1 格
+    last_draw: Option<std::time::Instant>,
     dm_sel: usize,
     dm_offset: usize,
     dm_rx: Option<std::sync::mpsc::Receiver<DmEvent>>,
@@ -730,6 +732,7 @@ impl App {
             wall_view: (120, 24),
             wall_dirty: false,
             wall_rebuilt_at: std::time::Instant::now(),
+            last_draw: None,
             dm_sel: 0,
             dm_offset: 0,
             dm_rx: None,
@@ -822,6 +825,7 @@ impl App {
             if self.need_clear {
                 self.need_clear = false;
                 terminal.clear()?;
+                self.last_draw = None; // 强制下一帧绘制
             }
             // 先更新播放位置，让本帧渲染用最新 pos（滚动更跟手）
             self.player.tick();
@@ -845,7 +849,16 @@ impl App {
             self.tick_report();
             self.check_dl();
             self.check_eof();
-            terminal.draw(|f| self.draw(f))?;
+            // 输入仍按 16ms 轮询；但弹幕画面按 30fps 绘制，
+            // 让 30 cells/s 的滚动每帧恰好移动 1 格，避免跳格闪烁
+            let now = std::time::Instant::now();
+            let wall_view = self.views[self.view_idx].kind == ViewKind::DanmakuWall;
+            let should_draw = !wall_view
+                || self.last_draw.map(|t| now.duration_since(t) >= Duration::from_millis(33)).unwrap_or(true);
+            if should_draw {
+                terminal.draw(|f| self.draw(f))?;
+                self.last_draw = Some(now);
+            }
             if self.should_quit {
                 return Ok(());
             }
