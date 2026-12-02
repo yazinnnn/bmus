@@ -560,6 +560,8 @@ pub struct App {
     pub views: Vec<View>,
     pub view_idx: usize,
     pub queue: VecDeque<Track>,
+    /// 当前播放的队列项索引（指针式队列，播放不移除）
+    queue_cur: Option<usize>,
     pub current: Option<Track>,
     pub status: String,
     pub input: Option<(String, String)>,
@@ -680,6 +682,7 @@ impl App {
             ],
             view_idx: 1,
             queue: VecDeque::new(),
+            queue_cur: None,
             current: None,
             status: String::new(),
             input: None,
@@ -1581,6 +1584,11 @@ impl App {
         if self.views[4].sel >= len {
             self.views[4].sel = len.saturating_sub(1);
         }
+        let cur = self.queue_cur;
+        self.views[4].hint = match cur {
+            Some(i) if i < len => format!("播放中: 第 {} 项 · Enter 重播 · d 删除", i + 1),
+            _ => "a 添加，d 删除，Enter 播放".into(),
+        };
     }
 
     // ---------------- 浏览导航 ----------------
@@ -1627,8 +1635,9 @@ impl App {
             Entry::Track(t) => {
                 if self.views[self.view_idx].kind == ViewKind::Queue {
                     let idx = self.views[self.view_idx].sel;
-                    if let Some(t2) = self.queue.remove(idx) {
-                        self.play_track(t2);
+                    if idx < self.queue.len() {
+                        self.queue_cur = Some(idx);
+                        self.play_track(t);
                         self.sync_queue_view();
                         return;
                     }
@@ -1733,10 +1742,20 @@ impl App {
                 }
             }
         }
-        if let Some(t) = self.queue.pop_front() {
-            self.play_track(t);
-            self.sync_queue_view();
-            return;
+        // 指针式队列：播放不移除，只有 next 时前进指针
+        let next_idx = match self.queue_cur {
+            Some(i) if i + 1 < self.queue.len() => Some(i + 1),
+            Some(_) => None, // 已到队列尾部
+            None if !self.queue.is_empty() => Some(0),
+            None => None,
+        };
+        if let Some(i) = next_idx {
+            if let Some(t) = self.queue.get(i).cloned() {
+                self.queue_cur = Some(i);
+                self.play_track(t);
+                self.sync_queue_view();
+                return;
+            }
         }
         if self.repeat == Repeat::Shuffle {
             if self.play_random_in_view() {
@@ -2445,6 +2464,7 @@ impl App {
             "q" | "quit" | "wq" => self.should_quit = true,
             "clear" => {
                 self.queue.clear();
+                self.queue_cur = None;
                 self.sync_queue_view();
                 self.status = "队列已清空".into();
             }
@@ -2811,6 +2831,7 @@ impl App {
             KeyCode::Char('d') => self.remove_selected(),
             KeyCode::Char('D') => {
                 self.queue.clear();
+                self.queue_cur = None;
                 self.sync_queue_view();
                 self.status = "队列已清空".into();
             }
@@ -3056,6 +3077,14 @@ impl App {
                     if let Some(t) = self.queue.remove(idx) {
                         self.status = format!("已移除: {}", t.title);
                     }
+                    // 修正指针：删掉的在指针前则指针左移；删掉的是当前项则指向同位置的新项
+                    self.queue_cur = match self.queue_cur {
+                        Some(c) if idx < c => Some(c - 1),
+                        Some(c) if idx == c => {
+                            if idx < self.queue.len() { Some(idx) } else { None }
+                        }
+                        other => other,
+                    };
                     self.sync_queue_view();
                 }
             }
@@ -3336,6 +3365,10 @@ impl App {
     fn draw_danmaku(&mut self, f: &mut Frame, area: Rect) {
         let vis = self.dm_visible();
         let inner_h = area.height.saturating_sub(2) as usize;
+        // 自动跟屏开启时，每帧都跟随最新可见弹幕（切入视图或静止时也要跟上）
+        if self.dm_follow && !vis.is_empty() {
+            self.dm_sel = vis.len() - 1;
+        }
         if self.dm_sel >= vis.len() {
             self.dm_sel = vis.len().saturating_sub(1);
         }

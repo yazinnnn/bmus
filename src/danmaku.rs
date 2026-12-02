@@ -453,3 +453,4 @@ fn parse_json(v: &Value, out: &mut Vec<DmLine>) {
         ));
     }
 }
+
