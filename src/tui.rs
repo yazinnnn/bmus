@@ -588,6 +588,8 @@ pub struct App {
     dm: Vec<DmLine>,
     /// 弹幕墙预计算的轨道项
     wall: Vec<crate::danmaku::WallItem>,
+    /// 直播弹幕墙的到达时间轴（直播弹幕没有视频内时间戳，用接收时刻代替）
+    wall_live_clock: Option<std::time::Instant>,
     dm_sel: usize,
     dm_offset: usize,
     dm_rx: Option<std::sync::mpsc::Receiver<DmEvent>>,
@@ -709,6 +711,7 @@ impl App {
             job_rx,
             dm: Vec::new(),
             wall: Vec::new(),
+            wall_live_clock: None,
             dm_sel: 0,
             dm_offset: 0,
             dm_rx: None,
@@ -929,6 +932,11 @@ impl App {
         self.dm_sel = 0;
         self.dm_offset = 0;
         self.dm_note.clear();
+        self.wall_live_clock = if t.source == Source::Live {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
 
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<DmEvent>();
@@ -1042,6 +1050,13 @@ impl App {
         }
         if new.is_empty() {
             return;
+        }
+        // 直播弹幕没有视频内时间戳：用接收时刻当 at，弹幕墙才能按到达顺序飘
+        if let Some(clock) = self.wall_live_clock {
+            let now = clock.elapsed().as_secs_f64();
+            for l in &mut new {
+                l.at = now;
+            }
         }
         self.dm.extend(new);
         // 只保留最近 3000 条
@@ -3501,7 +3516,11 @@ impl App {
             );
             return;
         }
-        let pos = self.player.snapshot().pos;
+        // 视频用播放进度，直播用弹幕到达时间轴
+        let pos = match self.wall_live_clock {
+            Some(clock) => clock.elapsed().as_secs_f64(),
+            None => self.player.snapshot().pos,
+        };
         let buf = f.buffer_mut();
         // 每格前景/背景单独写；用 lane % height 适配终端行数
         let rows = inner.height as usize;
@@ -3514,7 +3533,7 @@ impl App {
             let tw = unicode_width::UnicodeWidthStr::width(item.text.as_str()).max(1) as i32;
             let lane = item.lane % rows.max(1);
             let y = match item.mode {
-                5 => inner.y + lane as u16,                       // 顶部
+                5 | 2 => inner.y + lane as u16,                   // 顶部（含直播礼物/SC）
                 4 => inner.bottom() - 1 - lane as u16,            // 底部
                 _ => inner.y + lane as u16,                       // 滚动/逆向
             };
@@ -3522,7 +3541,7 @@ impl App {
                 continue;
             }
             let left = match item.mode {
-                5 | 4 => inner.x as i32 + ((inner.width as i32 - tw) / 2).max(0), // 居中
+                5 | 2 | 4 => inner.x as i32 + ((inner.width as i32 - tw) / 2).max(0), // 居中（含顶部/底部/礼物SC）
                 6 => inner.x as i32 - tw + (progress * (inner.width as f64 + tw as f64)) as i32, // 逆向：左→右
                 _ => inner.right() as i32 - (progress * (inner.width as f64 + tw as f64)) as i32, // 滚动：右→左
             };

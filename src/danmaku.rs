@@ -73,7 +73,7 @@ pub fn build_wall_items(lines: &[DmLine]) -> Vec<WallItem> {
     for l in lines {
         let w = unicode_width::UnicodeWidthStr::width(l.text.as_str()).max(1) as f64 + 2.0;
         let (g, life) = match l.mode {
-            5 => (1, STATIC_LIFE),
+            5 | 2 => (1, STATIC_LIFE), // 顶部弹幕；直播礼物/SC(mode=2) 也固定顶部更醒目
             4 => (2, STATIC_LIFE),
             6 => (3, (VW + w) / SCROLL_SPEED),
             _ => (0, (VW + w) / SCROLL_SPEED),
