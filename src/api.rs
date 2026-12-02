@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -124,6 +125,8 @@ pub struct Api {
     pace: Mutex<Option<std::time::Instant>>,
     /// video_detail 缓存，避免同一视频重复请求
     detail_cache: Mutex<std::collections::HashMap<String, Track>>,
+    /// 仅动态视图期间开启：跳过 pace 限速（并行拉取正文，观感优先）
+    fast: AtomicBool,
 }
 
 impl Api {
@@ -165,7 +168,13 @@ impl Api {
             audio_quality: cfg.audio_quality.clone(),
             pace: Mutex::new(None),
             detail_cache: Mutex::new(std::collections::HashMap::new()),
+            fast: AtomicBool::new(false),
         })
+    }
+
+    /// 动态视图批量拉取时开启：跳过全局 pace 限速
+    pub fn set_fast(&self, on: bool) {
+        self.fast.store(on, Ordering::Relaxed);
     }
 
     fn cookie(&self) -> String {
@@ -220,6 +229,9 @@ impl Api {
 
     /// 全局最小请求间隔，降低风控概率
     fn pace(&self) {
+        if self.fast.load(Ordering::Relaxed) {
+            return;
+        }
         let mut g = self.pace.lock().unwrap();
         if let Some(t) = *g {
             let gap = std::time::Duration::from_millis(700);
@@ -1689,7 +1701,7 @@ impl Api {
     }
 
     fn dyn_list_from(&self, d: &Value) -> (Vec<DynItem>, String, bool) {
-        let items = d["items"]
+        let mut items = d["items"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -1797,24 +1809,51 @@ impl Api {
                         }
                     }
                 }
-                let body_blank = item.text.is_empty() || item.text.starts_with("[图片 x0]");
-                if body_blank
-                    && matches!(item.kind.as_str(), "文字" | "图文")
-                    && item.image_urls.is_empty()
-                {
-                    if let Ok((t, urls)) = self.opus_detail_text(&item.id) {
-                        if !t.is_empty() {
-                            item.text = t.lines().next().unwrap_or("").chars().take(60).collect();
-                            item.body = t;
-                        }
-                        if item.image_urls.is_empty() {
-                            item.image_urls = urls;
-                        }
-                    }
-                }
                 Some(item)
             })
+            .collect::<Vec<DynItem>>();
+
+        // 正文缺失的图文/文字动态，并行拉 opus 详情（快模式下无 pace 延迟）
+        let need: Vec<String> = items
+            .iter()
+            .filter(|x| {
+                (x.text.is_empty() || x.text.starts_with("[图片 x0]"))
+                    && matches!(x.kind.as_str(), "文字" | "图文")
+                    && x.image_urls.is_empty()
+                    && !x.id.is_empty()
+            })
+            .map(|x| x.id.clone())
             .collect();
+        if !need.is_empty() {
+            let results: Mutex<std::collections::HashMap<String, (String, Vec<String>)>> =
+                Mutex::new(std::collections::HashMap::new());
+            for chunk in need.chunks(8) {
+                std::thread::scope(|s| {
+                    for id in chunk {
+                        let api = self;
+                        let id = id.clone();
+                        let results = &results;
+                        s.spawn(move || {
+                            if let Ok(v) = api.opus_detail_text(&id) {
+                                results.lock().unwrap().insert(id, v);
+                            }
+                        });
+                    }
+                }); // scope 结束，等待这一批线程全部完成
+            }
+            let detail = results.into_inner().unwrap();
+            for item in &mut items {
+                if let Some((t, urls)) = detail.get(&item.id) {
+                    if !t.is_empty() {
+                        item.text = t.lines().next().unwrap_or("").chars().take(60).collect();
+                        item.body = t.clone();
+                    }
+                    if item.image_urls.is_empty() {
+                        item.image_urls = urls.clone();
+                    }
+                }
+            }
+        }
         let next = d["offset"].as_str().unwrap_or("").to_string();
         let has_more = d["has_more"].as_bool().unwrap_or(false) && !next.is_empty();
         (items, next, has_more)

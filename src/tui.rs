@@ -310,10 +310,20 @@ fn worker(cfg: crate::config::Config, rx: std::sync::mpsc::Receiver<Job>, tx: st
             }
             Job::DynamicAll { offset } => {
                 let first = offset.is_empty();
-                let (r, lives) = match api.dynamic_items(&offset) {
-                    Ok(r) => (Ok(r), if first { api.dynamic_lives_dbg().unwrap_or_default().0 } else { vec![] }),
-                    Err(e) => (Err(e), vec![]),
+                // 动态视图批量拉取：临时跳过全局 pace 限速，并发拉动态列表与直播列表
+                api.set_fast(true);
+                let (r, lives) = {
+                    let api_ref = &api;
+                    let offset_ref = &offset;
+                    std::thread::scope(|s| {
+                        let h_dyn = s.spawn(move || api_ref.dynamic_items(offset_ref));
+                        let h_live = s.spawn(move || {
+                            if first { api_ref.dynamic_lives_dbg().unwrap_or_default().0 } else { vec![] }
+                        });
+                        (h_dyn.join().unwrap_or_else(|_| Err(anyhow::anyhow!("动态线程异常"))), h_live.join().unwrap_or_default())
+                    })
                 };
+                api.set_fast(false);
                 let out = match r {
                     Ok((items, next_offset, has_more)) => JobOut::DynamicAll {
                         items, lives, next_offset, has_more, err: None,
