@@ -590,6 +590,8 @@ pub struct App {
     wall: Vec<crate::danmaku::WallItem>,
     /// 直播弹幕墙的到达时间轴（直播弹幕没有视频内时间戳，用接收时刻代替）
     wall_live_clock: Option<std::time::Instant>,
+    /// 弹幕墙实际视口（列、行），由渲染帧更新，供轨道分配用
+    wall_view: (u16, u16),
     dm_sel: usize,
     dm_offset: usize,
     dm_rx: Option<std::sync::mpsc::Receiver<DmEvent>>,
@@ -712,6 +714,7 @@ impl App {
             dm: Vec::new(),
             wall: Vec::new(),
             wall_live_clock: None,
+            wall_view: (120, 24),
             dm_sel: 0,
             dm_offset: 0,
             dm_rx: None,
@@ -1064,7 +1067,8 @@ impl App {
             let cut = self.dm.len() - 3000;
             self.dm.drain(0..cut);
         }
-        self.wall = crate::danmaku::build_wall_items(&self.dm);
+        let (wv, wh) = self.wall_view;
+        self.wall = crate::danmaku::build_wall_items(&self.dm, wh as usize, wv as f64);
         // 正在看弹幕页且开了自动跟屏，才跟随到底部
         if self.dm_follow && self.views[self.view_idx].kind == ViewKind::Danmaku {
             let n = self.dm_visible().len();
@@ -3488,7 +3492,7 @@ impl App {
     }
 
     /// 真·弹幕墙：按播放进度把弹幕画到真实时间轴位置，直接写终端 cell
-    fn draw_danmaku_wall(&self, f: &mut Frame, area: Rect) {
+    fn draw_danmaku_wall(&mut self, f: &mut Frame, area: Rect) {
         f.render_widget(Clear, area);
         let border = Block::default()
             .borders(Borders::ALL)
@@ -3522,8 +3526,8 @@ impl App {
             None => self.player.snapshot().pos,
         };
         let buf = f.buffer_mut();
-        // 每格前景/背景单独写；用 lane % height 适配终端行数
-        let rows = inner.height as usize;
+        // 视口尺寸回传给轨道分配（下一批弹幕用）
+        self.wall_view = (inner.width, inner.height);
         for item in &self.wall {
             if pos < item.at || pos >= item.end {
                 continue;
@@ -3531,7 +3535,10 @@ impl App {
             let life = item.end - item.at;
             let progress = ((pos - item.at) / life).clamp(0.0, 1.0);
             let tw = unicode_width::UnicodeWidthStr::width(item.text.as_str()).max(1) as i32;
-            let lane = item.lane % rows.max(1);
+            let lane = item.lane;
+            if lane >= inner.height as usize {
+                continue;
+            }
             let y = match item.mode {
                 5 | 2 => inner.y + lane as u16,                   // 顶部（含直播礼物/SC）
                 4 => inner.bottom() - 1 - lane as u16,            // 底部
@@ -3559,14 +3566,20 @@ impl App {
                 n if n <= 18 => Modifier::DIM,
                 _ => Modifier::empty(),
             };
-            for (i, ch) in item.text.chars().enumerate() {
-                let cx = left + i as i32;
-                if cx < inner.x as i32 || cx >= inner.right() as i32 {
-                    continue;
+            // 按显示宽度累加列位置：中文占 2 列，不能用字符序号当列偏移
+            let mut col = 0i32;
+            for ch in item.text.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as i32;
+                let cx = left + col;
+                if cx >= inner.x as i32 && cx < inner.right() as i32 {
+                    let cell = buf.get_mut(cx as u16, y);
+                    cell.set_char(ch).set_fg(color);
+                    cell.modifier = modifier;
                 }
-                let cell = buf.get_mut(cx as u16, y);
-                cell.set_char(ch).set_fg(color);
-                cell.modifier = modifier;
+                col += cw;
+                if col > inner.width as i32 {
+                    break;
+                }
             }
         }
     }

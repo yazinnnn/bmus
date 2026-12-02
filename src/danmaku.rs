@@ -62,21 +62,35 @@ pub struct WallItem {
 
 /// 把弹幕行转成带轨道的弹幕墙项。
 /// mode: 1/2/3 滚动、4 底部、5 顶部、6 逆向、7/8/9 高级（降级为滚动）。
-pub fn build_wall_items(lines: &[DmLine]) -> Vec<WallItem> {
-    const VW: f64 = 80.0;          // 虚拟宽度，速度与终端尺寸解耦
-    const SCROLL_SPEED: f64 = 12.0; // cells/sec
-    const STATIC_LIFE: f64 = 4.0;   // 顶部/底部停留秒数
-    const MAX_LANES: usize = 32;
+pub fn build_wall_items(lines: &[DmLine], max_lanes: usize, view_width: f64) -> Vec<WallItem> {
+    const SCROLL_SPEED: f64 = 30.0; // cells/sec（按实际列宽）
+    const STATIC_LIFE: f64 = 3.0;   // 顶部/底部停留秒数
+    let max_lanes = max_lanes.max(1);
+
+    // 短时间内相同文本的刷屏弹幕去重（保留先到的），避免整屏重复字
+    let mut dedup: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let lines: Vec<&DmLine> = lines
+        .iter()
+        .filter(|l| {
+            match dedup.get(&l.text) {
+                Some(&last) if l.at - last < 6.0 => false,
+                _ => {
+                    dedup.insert(l.text.clone(), l.at);
+                    true
+                }
+            }
+        })
+        .collect();
 
     // 0 滚动 1 顶部 2 底部 3 逆向
     let mut groups: [Vec<WallItem>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for l in lines {
-        let w = unicode_width::UnicodeWidthStr::width(l.text.as_str()).max(1) as f64 + 2.0;
+        let w = unicode_width::UnicodeWidthStr::width(l.text.as_str()).max(1) as f64 + 1.0;
         let (g, life) = match l.mode {
             5 | 2 => (1, STATIC_LIFE), // 顶部弹幕；直播礼物/SC(mode=2) 也固定顶部更醒目
             4 => (2, STATIC_LIFE),
-            6 => (3, (VW + w) / SCROLL_SPEED),
-            _ => (0, (VW + w) / SCROLL_SPEED),
+            6 => (3, (view_width + w) / SCROLL_SPEED),
+            _ => (0, (view_width + w) / SCROLL_SPEED),
         };
         groups[g].push(WallItem {
             at: l.at,
@@ -90,33 +104,30 @@ pub fn build_wall_items(lines: &[DmLine]) -> Vec<WallItem> {
     }
     for g in &mut groups {
         g.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
-        let mut ends: Vec<f64> = Vec::new();
-        for item in g.iter_mut() {
-            let free = ends.iter().enumerate().take(MAX_LANES).find(|(_, e)| **e <= item.at);
+        let mut ends: Vec<f64> = Vec::with_capacity(max_lanes);
+        let mut kept = Vec::with_capacity(g.len());
+        for item in g.drain(..) {
+            // 找一条已经空闲的轨道
+            let free = ends.iter().enumerate().find(|(_, e)| **e <= item.at).map(|(i, _)| i);
             let lane = match free {
-                Some((i, _)) => {
+                Some(i) => {
                     ends[i] = item.end;
                     i
                 }
-                None if ends.len() < MAX_LANES => {
-                    // 还有空余轨道：新开一条，避免重叠
+                None if ends.len() < max_lanes => {
                     ends.push(item.end);
                     ends.len() - 1
                 }
                 None => {
-                    // 轨道用满：复用最早结束的（轻微重叠好过不显示）
-                    let i = ends
-                        .iter()
-                        .enumerate()
-                        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    ends[i] = item.end;
-                    i
+                    // 所有轨道都忙：丢弃这条弹幕，保证同轨道不重叠
+                    continue;
                 }
             };
-            item.lane = lane;
+            let mut it = item;
+            it.lane = lane;
+            kept.push(it);
         }
+        *g = kept;
     }
     let mut out = Vec::new();
     for g in groups {
@@ -211,6 +222,10 @@ pub fn parse_video_xml(xml: &str) -> Vec<DmLine> {
         let fields: Vec<&str> = attr.split(',').collect();
         let at: f64 = fields.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
         let mode: u8 = fields.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+        // 7 高级 / 8 代码 / 9 BAS 弹幕的正文是脚本/JSON，不是可读文字，终端无法还原，直接跳过
+        if matches!(mode, 7 | 8 | 9) {
+            continue;
+        }
         let font_size: u32 = fields.get(2).and_then(|s| s.parse().ok()).unwrap_or(25);
         let color: u32 = fields.get(3).and_then(|s| s.parse().ok()).unwrap_or(0xFFFFFF);
         let text = unescape(body);
@@ -553,7 +568,7 @@ mod wall_tests {
         lines.push(DmLine::new(1.0, "", "顶部", 0xFF0000, 5, DmKind::Danmu));
         lines.push(DmLine::new(1.0, "", "底部", 0x00FF00, 4, DmKind::Danmu));
         lines.push(DmLine::new(1.0, "", "逆向", 0x0000FF, 6, DmKind::Danmu));
-        let items = build_wall_items(&lines);
+        let items = build_wall_items(&lines, 24, 120.0);
         assert_eq!(items.len(), 23);
         assert!(items.iter().any(|x| x.mode == 5));
         assert!(items.iter().any(|x| x.mode == 4));
