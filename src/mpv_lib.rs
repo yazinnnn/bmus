@@ -439,6 +439,9 @@ impl MpvLib {
                     if !e.data.is_null() {
                         let ef = unsafe { &*(e.data as *const MpvEventEndFile) };
                         // reason: 0 EOF, 1 STOP, 2 QUIT, 3 ERROR, 4 REDIRECT
+                        if ef.reason == 0 {
+                            s.eof = true;
+                        }
                         if ef.reason == 3 || ef.error < 0 {
                             s.error = Some(if ef.error < 0 {
                                 self.err_str(ef.error)
@@ -456,7 +459,6 @@ impl MpvLib {
         let pos = self.get_double("time-pos");
         let dur = self.get_double("duration");
         let paused = self.get_flag("pause");
-        let eof = self.get_flag("eof-reached");
         let mut s = self.snap.lock().unwrap();
         // 换文件的瞬间属性还是上一条的，未 loaded 时不采信
         if s.loaded {
@@ -471,8 +473,6 @@ impl MpvLib {
         if let Some(p) = paused {
             s.paused = p;
         }
-        if let Some(e) = eof {
-            s.eof = e;
-        }
+        // eof-reached 在播放结束后变成不可用；EOF 由 EV_END_FILE(reason=0) 置位。
     }
 }

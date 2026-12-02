@@ -1841,8 +1841,22 @@ impl App {
     }
 
     fn play_random_in_view(&mut self) -> bool {
-        let len = self.views[self.view_idx].items.len();
-        if len == 0 {
+        let v = &self.views[self.view_idx];
+        let candidates: Vec<usize> = v
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                e.as_track().is_some()
+                    && self
+                        .current
+                        .as_ref()
+                        .map(|t| v.items[*i].as_track().map(|x| x.key()) != Some(t.key()))
+                        .unwrap_or(true)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
             return false;
         }
         // 用时间纳秒做伪随机，省掉 rand 依赖
@@ -1850,14 +1864,8 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as usize)
             .unwrap_or(0);
-        let mut idx = seed % len;
-        for _ in 0..len {
-            if self.views[self.view_idx].items[idx].as_track().is_some() {
-                return self.play_view_index(idx);
-            }
-            idx = (idx + 1) % len;
-        }
-        false
+        let idx = candidates[seed % candidates.len()];
+        self.play_view_index(idx)
     }
 
     fn poll_jobs(&mut self) {

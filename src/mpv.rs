@@ -187,6 +187,11 @@ impl Mpv {
                             "end-file" => {
                                 let mut s = snap.lock().unwrap();
                                 s.loaded = false;
+                                // eof-reached 在播放结束后会变成 property unavailable，
+                                // 不能靠它判断曲目结束；end-file(reason=eof) 才可靠。
+                                if v["reason"].as_str() == Some("eof") {
+                                    s.eof = true;
+                                }
                                 let bad = v["reason"].as_str() == Some("error")
                                     || !v["file_error"].is_null();
                                 if bad {
@@ -393,6 +398,8 @@ impl Mpv {
         self.get_property("time-pos", Prop::Pos);
         self.get_property("duration", Prop::Dur);
         self.get_property("pause", Prop::Paused);
+        // 不再轮询 eof-reached：结束后它会变成 property unavailable。
+        // EOF 由读线程的 end-file(reason=eof) 事件置位。
     }
 
     #[allow(dead_code)]
@@ -456,3 +463,4 @@ pub fn play_blocking(mpv_path: &str, url: &str, cookie: &str, live: bool) -> Res
     }
     Ok(())
 }
+
