@@ -31,6 +31,8 @@ pub struct Config {
     pub allow_send: bool,
     /// 图文动态是否在终端用半块字符渲染缩略图（chafa 风格）
     pub image_preview: bool,
+    /// 弹幕墙绘制帧率（1–60，默认 30）；速度固定 30 cells/s，帧率越低每帧跳格越多
+    pub danmaku_fps: u32,
 }
 
 impl Default for Config {
@@ -52,6 +54,7 @@ impl Default for Config {
             max_bitrate: 192,
             allow_send: true,
             image_preview: true,
+            danmaku_fps: 30,
         }
     }
 }

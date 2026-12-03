@@ -282,6 +282,8 @@ ffmpeg_path = "ffmpeg"
 max_bitrate = 192
 allow_send = true      # :say/:cmt/点赞总开关（默认开；仍受手动确认 + 8s/30次限频保护）
 image_preview = true   # 图片渲染默认开关（i 键循环：关/原生/字符）
+danmaku_fps = 30       # 弹幕墙绘制帧率 1–60（默认 30）
+                       # 速度固定 30 cells/s：帧率越低每帧跳格越多（6fps≈跳5格），越高越连惯但每格停留短
 ```
 
 模板字段：`%(upload_date)s`、`%(title)s`、`%(title).150B`（按**字节**截断，中文 3 字节/字）、`%(id)s`、`%(ext)s`。渲染后做文件名净化（`/ \ : * ? " < > |` 与控制字符 → `_`），整段名字超 240 字节在扩展名前截断，避免撞 `NAME_MAX=255`。

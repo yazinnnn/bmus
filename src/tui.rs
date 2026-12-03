@@ -853,8 +853,12 @@ impl App {
             // 让 30 cells/s 的滚动每帧恰好移动 1 格，避免跳格闪烁
             let now = std::time::Instant::now();
             let wall_view = self.views[self.view_idx].kind == ViewKind::DanmakuWall;
+            let fps = self.cfg.danmaku_fps.clamp(1, 60).max(1);
+            let frame_ms = 1000u64 / fps as u64;
             let should_draw = !wall_view
-                || self.last_draw.map(|t| now.duration_since(t) >= Duration::from_millis(33)).unwrap_or(true);
+                || self.last_draw
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(frame_ms))
+                    .unwrap_or(true);
             if should_draw {
                 terminal.draw(|f| self.draw(f))?;
                 self.last_draw = Some(now);
