@@ -652,7 +652,7 @@ impl Api {
     }
 
     /// 直播点赞：一次请求可上报 click_time 次；这里按每批 clicks 次、批间隔 300ms 连点
-    pub fn live_like_burst(&self, room_id: i64, clicks: u32, batches: u32) -> Result<u32> {
+    pub fn live_like_burst(&self, room_id: i64, clicks: u32, batches: u32, delay_ms: u64) -> Result<u32> {
         if self.mid <= 0 {
             anyhow::bail!("未登录（缺少 DedeUserID）");
         }
@@ -666,7 +666,7 @@ impl Api {
         let mut ok = 0u32;
         for i in 0..batches {
             if i > 0 {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
             let params = [
                 ("click_time".to_string(), clicks.to_string()),
