@@ -644,6 +644,60 @@ impl Api {
         ))
     }
 
+    /// 直播间主播 uid（点赞接口需要 anchor_id）
+    pub fn live_anchor(&self, room_id: i64) -> Result<i64> {
+        let url = format!("https://api.live.bilibili.com/room/v1/Room/get_info?room_id={}", room_id);
+        let d = self.data(&url, REF_LIVE)?;
+        Ok(d["uid"].as_i64().unwrap_or(0))
+    }
+
+    /// 直播点赞：一次请求可上报 click_time 次；这里按每批 clicks 次、批间隔 300ms 连点
+    pub fn live_like_burst(&self, room_id: i64, clicks: u32, batches: u32) -> Result<u32> {
+        if self.mid <= 0 {
+            anyhow::bail!("未登录（缺少 DedeUserID）");
+        }
+        let csrf = self.csrf().ok_or_else(|| anyhow!("未登录（缺少 bili_jct）"))?;
+        let anchor = self.live_anchor(room_id)?;
+        if anchor <= 0 {
+            anyhow::bail!("取不到主播 uid");
+        }
+        let url = "https://api.live.bilibili.com/xlive/app-ucenter/v1/like_info_v3/like/likeReportV3";
+        self.set_fast(true);
+        let mut ok = 0u32;
+        for i in 0..batches {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let params = [
+                ("click_time".to_string(), clicks.to_string()),
+                ("room_id".to_string(), room_id.to_string()),
+                ("uid".to_string(), self.mid.to_string()),
+                ("anchor_id".to_string(), anchor.to_string()),
+                ("csrf_token".to_string(), csrf.clone()),
+                ("csrf".to_string(), csrf.clone()),
+                ("visit_id".to_string(), String::new()),
+            ];
+            let body = params
+                .iter()
+                .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            let mut r = self.http.post(url)
+                .header("Referer", format!("https://live.bilibili.com/{}", room_id))
+                .header("Origin", "https://live.bilibili.com")
+                .header("User-Agent", UA)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body);
+            let ck = self.cookie();
+            if !ck.is_empty() { r = r.header("Cookie", ck); }
+            let text = r.send().ok().and_then(|x| x.text().ok()).unwrap_or_default();
+            let code = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["code"].as_i64()).unwrap_or(-1);
+            if code == 0 { ok += clicks; }
+        }
+        self.set_fast(false);
+        Ok(ok)
+    }
+
     /// 直播是音视频复用流：取最低画质 + mpv --no-video，带宽仍高于纯音频
     pub fn live_stream(&self, room_id: i64, low: bool) -> Result<StreamUrls> {
         self.live_stream_qn(room_id, if low { 250 } else { 10000 }, low)
@@ -2298,6 +2352,7 @@ fn find_i64(v: &Value, key: &str) -> Option<i64> {
         _ => None,
     }
 }
+
 
 
 

@@ -240,6 +240,8 @@ bmus livetest <room> --secs 15                    # 逐档实测直播音频码�
 :season BV18fhb65EGs      看某视频所属合集的全部剧集
 :dynamic                  重新拉动态（直播列表置顶）
 :dl / :star / :unstar / :like
+:livelike 100         直播点赞 100 次（每 300ms 一次请求，每次 1 赞）
+:livelike 1000 50     直播点赞 1000 次（20 批 × 50，间隔 300ms，更快触发点赞特效）
 :login / :logout
 :vol 80   :clear   :q
 :comments            打开当前视频的评论区

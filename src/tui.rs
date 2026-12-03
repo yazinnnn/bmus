@@ -100,6 +100,8 @@ pub enum Job {
     Say { text: String, target: SayTarget },
     /// 直播间高能榜（只读）
     Rank { room: i64 },
+    /// 直播连点（每批 300ms 间隔）
+    LiveLikeBurst { room: i64, clicks: u32, batches: u32 },
     /// 动态全类型 feed
     DynamicAll { offset: String },
     /// 评论列表（root=Some 表示拉某条评论的回复）
@@ -367,6 +369,13 @@ fn worker(cfg: crate::config::Config, rx: std::sync::mpsc::Receiver<Job>, tx: st
                     Ok(()) => if on { format!("已点赞动态 · {}", label) } else { format!("已取消点赞 · {}", label) },
                     Err(e) => format!("{}", e),
                 }));
+            }
+            Job::LiveLikeBurst { room, clicks, batches } => {
+                let out = match api.live_like_burst(room, clicks, batches) {
+                    Ok(ok) => format!("直播点赞完成：成功 {} 次（{} 批 × {}）", ok, batches, clicks),
+                    Err(e) => format!("直播点赞失败: {}", e),
+                };
+                let _ = tx.send(JobOut::Note(out));
             }
             Job::DynImages { key, urls } => {
                 let mut images = Vec::new();
@@ -2611,6 +2620,31 @@ impl App {
             "say" => self.cmd_say(arg),
             "rank" | "gold" => self.show_rank(),
             "like" => self.act_like(true),
+            "livelike" => {
+                // 用法：:livelike [总次数=100] [每批点赞数=1]
+                // 例 :livelike 100 50 → 2 次请求、间隔 300ms、共 100 赞（更快触发特效）
+                let fields: Vec<&str> = arg.split_whitespace().collect();
+                let total = fields.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(100).clamp(1, 5000);
+                let per = fields.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).clamp(1, 100);
+                let batches = ((total + per - 1) / per).max(1);
+                match self.current.as_ref() {
+                    Some(t) if t.source == Source::Live => {
+                        if let Some(room) = t.room_id {
+                            if !self.cfg.allow_send {
+                                self.status = "写操作关闭：config.toml 设 allow_send = true".into();
+                            } else if !self.allow_write() {
+                                // allow_write 已在内部写入状态提示
+                            } else {
+                                self.status = format!("直播点赞 {} 次（{} 批 × {}，300ms 间隔）…", total, batches, per);
+                                let _ = self.job_tx.send(Job::LiveLikeBurst { room, clicks: per, batches });
+                            }
+                        } else {
+                            self.status = "当前直播间号无效".into();
+                        }
+                    }
+                    _ => self.status = "需要先播放一个直播间（:live 房间号）".into(),
+                }
+            }
             "star" | "collect" => self.act_fav(true),
             "unstar" | "uncollect" => self.act_fav(false),
             "dl" | "download" => self.download_selected(),
