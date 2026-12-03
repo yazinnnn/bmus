@@ -208,7 +208,8 @@ pub fn parse_video_xml(xml: &str) -> Vec<DmLine> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(pos) = rest.find("<d p=\"") {
-        let after = &rest[pos + 7..];
+        // `<d p="` 共 6 个字符；原来写 7 会吃掉时间戳首位（231.861 → 31.861）
+        let after = &rest[pos + 6..];
         let (attr, tail) = match after.find("\">") {
             Some(e) => (&after[..e], &after[e + 2..]),
             None => break,
@@ -583,5 +584,21 @@ mod wall_tests {
             }
             last_by_lane.insert(it.lane, it.end);
         }
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+    #[test]
+    fn parse_full_timestamp() {
+        // 回归测试：`<d p="` 是 6 字符，多跳一位会把 231.861 吃成 31.861
+        let xml = r#"<i><d p="231.86100,1,25,16777215,1790831466,0,f2bb6759,2212413707974515456,9">又卖萌</d><d p="9.42000,1,25,16777215,0,0,x,1,9">短</d></i>"#;
+        let lines = parse_video_xml(xml);
+        let target = lines.iter().find(|l| l.text == "又卖萌").unwrap();
+        assert!((target.at - 231.861).abs() < 0.001, "got {}", target.at);
+        assert_eq!(crate::api::fmt_time(target.at as u64), "03:51");
+        let short = lines.iter().find(|l| l.text == "短").unwrap();
+        assert!((short.at - 9.42).abs() < 0.001, "got {}", short.at);
     }
 }
