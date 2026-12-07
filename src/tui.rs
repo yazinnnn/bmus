@@ -1111,14 +1111,18 @@ impl App {
             }
         }
         self.dm.extend(new);
-        // 只保留最近 3000 条
-        if self.dm.len() > 3000 {
-            let cut = self.dm.len() - 3000;
-            self.dm.drain(0..cut);
+        // 直播是无限流，只保留最近 3000 条即可；视频弹幕是有限的，
+        // 必须全量保留（直播回放/长视频动辄上万条，砍掉前面的会让开头没有弹幕）
+        let live = self.wall_live_clock.is_some();
+        if live {
+            const LIVE_KEEP: usize = 3000;
+            if self.dm.len() > LIVE_KEEP {
+                let cut = self.dm.len() - LIVE_KEEP;
+                self.dm.drain(0..cut);
+            }
         }
         self.wall_dirty = true;
         // 视频弹幕一次性到齐，立即重建；直播弹幕持续到达，节流重排避免每帧卡
-        let live = self.wall_live_clock.is_some();
         if !live || self.wall_rebuilt_at.elapsed() >= Duration::from_millis(80) {
             let (wv, wh) = self.wall_view;
             self.wall = crate::danmaku::build_wall_items(&self.dm, wh as usize, wv as f64);
