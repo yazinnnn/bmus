@@ -3515,12 +3515,15 @@ impl App {
         let width = area.width.saturating_sub(4) as usize;
         let mut lines: Vec<Line> = Vec::new();
         if vis.is_empty() {
+            let msg = if !self.dm_note.is_empty() {
+                format!("  {}", self.dm_note)
+            } else if self.current.is_some() {
+                "  (等待弹幕…)".to_string()
+            } else {
+                "  (先播放视频或直播)".to_string()
+            };
             lines.push(Line::from(Span::styled(
-                if self.current.is_some() {
-                    "  (等待弹幕…)"
-                } else {
-                    "  (先播放视频或直播)"
-                },
+                msg,
                 Style::default().fg(Color::DarkGray),
             )));
         }

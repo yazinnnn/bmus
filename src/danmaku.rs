@@ -168,6 +168,8 @@ pub fn spawn_video(
         let segs = ((duration.max(1) + 359) / 360).clamp(1, 30) as u32;
         let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
         let mut prev_digest = String::new();
+        let mut got_any = false;
+        let mut had_error = false;
         for seg in 1..=segs {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -188,16 +190,25 @@ pub fn spawn_video(
                         }
                     }
                     if !fresh.is_empty() {
+                        got_any = true;
                         fresh.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
                         let _ = tx.send(DmEvent::Lines(fresh));
                     }
                 }
                 Err(e) => {
+                    had_error = true;
                     if seg == 1 {
                         let _ = tx.send(DmEvent::Note(format!("弹幕拉取失败: {}", e)));
                     }
                 }
             }
+        }
+        if !got_any && !had_error {
+            // 直播回放/录播的弹幕池常常是空的：官方回放本身不带弹幕，
+            // 第三方“弹幕版”则是把弹幕烧录进了画面。这里明确提示，避免看成加载失败。
+            let _ = tx.send(DmEvent::Note(
+                "无弹幕数据（官方直播回放通常无弹幕；弹幕版已烧录在画面里）".into(),
+            ));
         }
         let _ = tx.send(DmEvent::End);
     })
