@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "bmus"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "brotli 7.0.0",
