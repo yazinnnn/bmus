@@ -57,7 +57,7 @@ cmus 风格的 bilibili 终端播放器（bmus = bilibili + cmus）：视频、�
 | 设备指纹 | `/x/frontend/finger/spi` |
 | 登录二维码 | `/x/passport-login/web/qrcode/generate`、`/qrcode/poll`（凭证在轮询响应的 `Set-Cookie`） |
 | 当前用户 | `/x/web-interface/nav` |
-| 视频弹幕 | `/x/v1/dm/list.so?oid=&pid=&segment_index=`（raw deflate 的 XML） |
+| 视频弹幕 | `/x/v2/dm/web/seg.so?oid=&pid=&segment_index=`（protobuf，360 秒/段；失败退回 `/x/v1/dm/list.so` 的 XML） |
 | 直播弹幕 token/节点 | `/xlive/web-room/v1/index/getDanmuInfo`（wbi） |
 | 直播弹幕流 | `wss://<host>/sub`（握手 op=7、心跳 op=2、protover=3 → brotli） |
 | 发视频弹幕 | `POST /x/v2/dm/post`（wbi + csrf） |
@@ -78,7 +78,7 @@ cmus 风格的 bilibili 终端播放器（bmus = bilibili + cmus）：视频、�
 5. **翻页与风控。** 搜索/热门/收藏/UP/合集/播放列表/动态都支持 `>` 追加下一页；合集与播放列表每页 100 条尽量一页装完；全局请求间隔 700ms，命中 `-799/-352/-509/-412` 或 HTTP 412 时按 1.5s→3.5s→7s 退避，worker 再等 25s 重试一次。
 6. **登录态。** `:login` 拉二维码、用半块字符在终端渲染、轮询结果，凭证从 `Set-Cookie` 解析后写入 `config.toml`（600）。`buvid3/buvid4` 首次运行自动获取，缺失会被判风控。
 7. **下载与归档。** 音轨先落临时文件，再按 opus → m4a(AAC) → mp3 顺序用 ffmpeg 转封装/转码（源码率高于 `max_bitrate` 才压到该值），写入 title/artist/date/comment（原始链接含 `?p=N`）/bvid。没有 ffmpeg 时降级为原样保存（无元数据）。多分P一次下全；重下按 `pubdate` 比对跳过。UP 目录名在 SQLite 里与 `uid` 绑定，只取第一次创建的名字，改名不会新建文件夹。
-8. **弹幕引擎。** 视频走 XML 分段接口，`raw deflate` 自己解（reqwest 不解裸 deflate），解析 `<d p="时间,模式,字号,颜色,…">`；公共服务端无视 `segment_index`，几段返回同一份内容，因此按内容摘要去重、内容不变即停止翻段。直播走 comet WebSocket：`getDanmuInfo`（wbi 签名）取 token+节点，握手 `op=7`、25 秒心跳 `op=2`、`protover=3` 的分包用 brotli 解、`protover=2` 用 zlib 解，逐层拆包后按 `cmd` 取 `DANMU_MSG`/`SEND_GIFT`/`SUPER_CHAT_MESSAGE`/`GUARD_BUY`。线程独立于 UI，token 按房间缓存，只有首连/认证失败/节点全挂才重新请求。
+8. **弹幕引擎。** 视频优先走网页播放器的 `/x/v2/dm/web/seg.so`（protobuf，360 秒一段），自己解 `DanmakuElem`（2=时间ms、3=模式、4=字号、5=颜色、7=正文）；失败或全空时退回旧 XML 接口 `/x/v1/dm/list.so`（`raw deflate` 自己解），解析 `<d p="时间,模式,字号,颜色,…">`。旧 XML 接口会忽略 `segment_index` 并把总量截断到约 9600 条，所以长回放/热门视频必须用 `seg.so`。直播走 comet WebSocket：`getDanmuInfo`（wbi 签名）取 token+节点，握手 `op=7`、25 秒心跳 `op=2`、`protover=3` 的分包用 brotli 解、`protover=2` 用 zlib 解，逐层拆包后按 `cmd` 取 `DANMU_MSG`/`SEND_GIFT`/`SUPER_CHAT_MESSAGE`/`GUARD_BUY`。线程独立于 UI，token 按房间缓存，只有首连/认证失败/节点全挂才重新请求。
 9. **播放计入数据。** 视频每 20 秒发一次心跳（且进度必须前进 ≥5 秒，暂停/空转不发），`played_time/real_played_time` 用真实进度，B 站据此写播放历史；直播播放时调 `roomEntryAction` 进房，历史里会出现该直播间。`ffprobe`/`mpv` 侧不参与上报。
 10. **卡顿自愈。** 播放中位置连续 12 秒不动（暂停/结束不算）即判卡顿：先切备用 CDN，URL 用完就重新解析播放地址；20 秒冷却避免死循环，恢复时不重建弹幕线程与上报状态。
 11. **配置向前兼容。** 启动时把当前版本的全部字段与旧 `config.toml` 比对，只**追加**缺失项（默认值），用户改过的值和手写注释原样保留——以后加配置项不用手动补。
@@ -305,7 +305,7 @@ downloads(id, uid, bvid, page, title, path, pubdate, ts)  -- 去重依据 pubdat
 - 同 IP 高频请求会触发 `-799/-412`，程序会退避重试，仍失败需等待或换网络。
 - 点赞只支持"赞"，无取消赞；收藏固定写入默认收藏夹。
 - 弹幕只做「显示 + 发一条」，不支持样式/屏蔽词管理、不支持批量或自动回复。
-- 直播回放的弹幕：B 站官方回放视频的弹幕池通常是空的（网页上也显示 0 条），没有可加载的数据；UP 上传的「弹幕版」是把弹幕烧录进画面，属于视频图像。遇到这种视频，弹幕视图会提示「无弹幕数据」。
+- 直播回放：官方回放使用与网页播放器相同的 `seg.so` 分段接口；手动上传的回放或「弹幕版」（弹幕已烧录进画面）本身没有弹幕池，弹幕视图会提示「无弹幕数据」。
 - 发弹幕受服务端规则限制：部分直播间要求关注/粉丝牌等级/手机号，超频会被禁言；程序只能保证自身限频，不能绕过平台限制。
 - 播放上报只发真实进度；刻意循环空播刷播放属于违规，不在实现范围。
 - 高能榜必须登录，且只读；上榜靠消费，与是否用 bmus 无关；房间离线时返回 `-400`。

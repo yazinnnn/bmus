@@ -148,7 +148,7 @@ pub enum DmEvent {
 
 // ---------------- 视频弹幕 ----------------
 
-/// 视频弹幕线程：按 360 秒一段顺序拉取并回传
+/// 视频弹幕线程：优先用网页播放器的 seg.so（protobuf，360s/段），失败再退回 list.so
 pub fn spawn_video(
     cfg: Config,
     cid: i64,
@@ -165,23 +165,60 @@ pub fn spawn_video(
                 return;
             }
         };
-        let segs = ((duration.max(1) + 359) / 360).clamp(1, 30) as u32;
+        // 长回放可能几十段；上限 240 段（24h）。按序拉取，先到的先显示
+        let segs = ((duration.max(1) + 359) / 360).clamp(1, 240) as u32;
         let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
         let mut prev_digest = String::new();
         let mut got_any = false;
         let mut had_error = false;
+        let mut empty_streak = 0u32;
         for seg in 1..=segs {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            match api.dm_xml(cid, aid, seg) {
-                Ok(xml) => {
-                    // 服务端常常忽略 segment_index，几段返回同一份内容：内容没变就不再翻
-                    let digest = format!("{:x}", md5::compute(&xml));
+            match api.dm_seg(cid, aid, seg) {
+                Ok(buf) => {
+                    let parsed = parse_video_seg(&buf);
+                    if parsed.is_empty() {
+                        // 中间偶尔有空的 360s 段；连续空太多就认为没有弹幕，别再空翻
+                        empty_streak += 1;
+                        if empty_streak >= 5 {
+                            break;
+                        }
+                        continue;
+                    }
+                    empty_streak = 0;
+                    // 服务端偶尔忽略 segment_index：连续两段完全相同就停
+                    let digest = format!("{:x}", md5::compute(&buf));
                     if digest == prev_digest {
                         break;
                     }
                     prev_digest = digest;
+                    let mut fresh = Vec::new();
+                    for l in parsed {
+                        let key = ((l.at * 1000.0).round() as i64, l.text.clone());
+                        if seen.insert(key) {
+                            fresh.push(l);
+                        }
+                    }
+                    if !fresh.is_empty() {
+                        got_any = true;
+                        fresh.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+                        let _ = tx.send(DmEvent::Lines(fresh));
+                    }
+                }
+                Err(e) => {
+                    had_error = true;
+                    if !got_any && seg == 1 {
+                        let _ = tx.send(DmEvent::Note(format!("弹幕拉取失败: {}", e)));
+                    }
+                }
+            }
+        }
+        // 兜底：seg.so 全空/不可用时退回旧的 list.so（会截断，但总比没有强）
+        if !got_any {
+            match api.dm_xml(cid, aid, 1) {
+                Ok(xml) => {
                     let mut fresh = Vec::new();
                     for l in parse_video_xml(&xml) {
                         let key = (l.at as i64, l.text.clone());
@@ -196,18 +233,18 @@ pub fn spawn_video(
                     }
                 }
                 Err(e) => {
-                    had_error = true;
-                    if seg == 1 {
+                    if !had_error {
+                        had_error = true;
                         let _ = tx.send(DmEvent::Note(format!("弹幕拉取失败: {}", e)));
                     }
                 }
             }
         }
         if !got_any && !had_error {
-            // 直播回放/录播的弹幕池常常是空的：官方回放本身不带弹幕，
-            // 第三方“弹幕版”则是把弹幕烧录进了画面。这里明确提示，避免看成加载失败。
+            // 有些视频（手动上传的回放、第三方“弹幕版”）根本没有弹幕池；
+            // “弹幕版”的弹幕是烧录进画面的，不是可加载的数据。明确提示，避免看成加载失败。
             let _ = tx.send(DmEvent::Note(
-                "无弹幕数据（官方直播回放通常无弹幕；弹幕版已烧录在画面里）".into(),
+                "无弹幕数据（该视频没有弹幕池；弹幕版的弹幕已烧录在画面里）".into(),
             ));
         }
         let _ = tx.send(DmEvent::End);
@@ -247,6 +284,119 @@ pub fn parse_video_xml(xml: &str) -> Vec<DmLine> {
         // 视频弹幕没有用户名，B 站 XML 里也没有；用空串占位
         let mut line = DmLine::new(at, "", &text, color, mode, DmKind::Danmu);
         line.font_size = font_size;
+        out.push(line);
+    }
+    out
+}
+
+// ---------------- seg.so protobuf ----------------
+
+enum PbVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*i)?;
+        *i += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+fn pb_fields(buf: &[u8]) -> Vec<(u32, PbVal<'_>)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < buf.len() {
+        let key = match read_varint(buf, &mut i) {
+            Some(k) => k,
+            None => break,
+        };
+        let field = (key >> 3) as u32;
+        match key & 7 {
+            0 => match read_varint(buf, &mut i) {
+                Some(v) => out.push((field, PbVal::Varint(v))),
+                None => break,
+            },
+            2 => {
+                let len = match read_varint(buf, &mut i) {
+                    Some(l) => l as usize,
+                    None => break,
+                };
+                let end = match i.checked_add(len) {
+                    Some(e) if e <= buf.len() => e,
+                    _ => break,
+                };
+                out.push((field, PbVal::Bytes(&buf[i..end])));
+                i = end;
+            }
+            1 => {
+                if i + 8 > buf.len() {
+                    break;
+                }
+                i += 8;
+            }
+            5 => {
+                if i + 4 > buf.len() {
+                    break;
+                }
+                i += 4;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// 解析 seg.so 的 `DmSegMobileReply`（protobuf）。
+/// `DanmakuElem`: 2=progress(ms) / 3=mode / 4=fontsize / 5=color / 7=content
+pub fn parse_video_seg(buf: &[u8]) -> Vec<DmLine> {
+    let mut out = Vec::new();
+    for (f, v) in pb_fields(buf) {
+        if f != 1 {
+            continue;
+        }
+        let elem = match v {
+            PbVal::Bytes(b) => b,
+            _ => continue,
+        };
+        let (mut progress, mut mode, mut font_size, mut color, mut text) =
+            (0u64, 1u64, 25u64, 0xFFFFFFu64, "");
+        for (k, vv) in pb_fields(elem) {
+            match (k, vv) {
+                (2, PbVal::Varint(x)) => progress = x,
+                (3, PbVal::Varint(x)) => mode = x,
+                (4, PbVal::Varint(x)) => font_size = x,
+                (5, PbVal::Varint(x)) => color = x,
+                (7, PbVal::Bytes(b)) => text = std::str::from_utf8(b).unwrap_or(""),
+                _ => {}
+            }
+        }
+        // 高级/代码/BAS 弹幕在终端无法还原，跳过
+        if matches!(mode, 7 | 8 | 9) {
+            continue;
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut line = DmLine::new(
+            progress as f64 / 1000.0,
+            "",
+            text,
+            color as u32,
+            mode as u8,
+            DmKind::Danmu,
+        );
+        line.font_size = font_size as u32;
         out.push(line);
     }
     out
@@ -611,5 +761,56 @@ mod time_tests {
         assert_eq!(crate::api::fmt_time(target.at as u64), "03:51");
         let short = lines.iter().find(|l| l.text == "短").unwrap();
         assert!((short.at - 9.42).abs() < 0.001, "got {}", short.at);
+    }
+}
+
+#[cfg(test)]
+mod seg_tests {
+    use super::*;
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out
+    }
+
+    fn field(f: u32, wt: u8, payload: &[u8]) -> Vec<u8> {
+        let mut o = varint(((f as u64) << 3) | wt as u64);
+        if wt == 2 {
+            o.extend(varint(payload.len() as u64));
+        }
+        o.extend_from_slice(payload);
+        o
+    }
+
+    #[test]
+    fn parse_protobuf_seg() {
+        let mut elem = Vec::new();
+        elem.extend(field(2, 0, &varint(5556))); // progress ms
+        elem.extend(field(3, 0, &varint(1))); // mode
+        elem.extend(field(4, 0, &varint(25))); // fontsize
+        elem.extend(field(5, 0, &varint(0xFFFFFF))); // color
+        elem.extend(field(7, 2, b"hello")); // content
+        let mut top = Vec::new();
+        top.extend(field(1, 2, &elem));
+        // 非 1 号字段应忽略
+        top.extend(field(2, 0, &varint(1)));
+
+        let lines = parse_video_seg(&top);
+        assert_eq!(lines.len(), 1);
+        let l = &lines[0];
+        assert!((l.at - 5.556).abs() < 1e-6, "at={}", l.at);
+        assert_eq!(l.mode, 1);
+        assert_eq!(l.font_size, 25);
+        assert_eq!(l.color, 0xFFFFFF);
+        assert_eq!(l.text, "hello");
     }
 }

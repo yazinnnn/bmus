@@ -851,8 +851,8 @@ impl Api {
 
     // ---------- 弹幕 / 播放上报 / 高能榜 ----------
 
-    /// 原始文本 GET（弹幕 XML 这类非 JSON 接口）
-    fn raw_text(&self, url: &str, referer: &str) -> Result<String> {
+    /// 原始字节 GET（seg.so protobuf / XML 等非 JSON 接口）
+    fn raw_bytes(&self, url: &str, referer: &str) -> Result<Vec<u8>> {
         for attempt in 0..3u32 {
             self.pace();
             let mut r = self
@@ -875,29 +875,7 @@ impl Api {
                     if raw.is_empty() {
                         continue;
                     }
-                    if let Ok(t) = std::str::from_utf8(&raw) {
-                        if t.trim_start().starts_with('<') || t.trim_start().starts_with('{') {
-                            return Ok(t.to_string());
-                        }
-                    }
-                    // B 站弹幕 XML 用 raw deflate，reqwest 不自动解，自己来
-                    for dec in ["zlib", "deflate"] {
-                        let out = if dec == "zlib" {
-                            let mut d = flate2::read::ZlibDecoder::new(&raw[..]);
-                            let mut v = Vec::new();
-                            d.read_to_end(&mut v).map(|_| v)
-                        } else {
-                            let mut d = flate2::read::DeflateDecoder::new(&raw[..]);
-                            let mut v = Vec::new();
-                            d.read_to_end(&mut v).map(|_| v)
-                        };
-                        if let Ok(v) = out {
-                            if let Ok(t) = String::from_utf8(v) {
-                                return Ok(t);
-                            }
-                        }
-                    }
-                    bail!("弹幕响应无法解码（{} 字节）", raw.len())
+                    return Ok(raw.to_vec());
                 }
                 Err(e) => {
                     if attempt == 2 {
@@ -908,6 +886,34 @@ impl Api {
             std::thread::sleep(Duration::from_millis(800));
         }
         bail!("弹幕接口无响应（可能被限流）")
+    }
+
+    /// 原始文本 GET（弹幕 XML 这类非 JSON 接口）
+    fn raw_text(&self, url: &str, referer: &str) -> Result<String> {
+        let raw = self.raw_bytes(url, referer)?;
+        if let Ok(t) = std::str::from_utf8(&raw) {
+            if t.trim_start().starts_with('<') || t.trim_start().starts_with('{') {
+                return Ok(t.to_string());
+            }
+        }
+        // B 站弹幕 XML 用 raw deflate，reqwest 不自动解，自己来
+        for dec in ["zlib", "deflate"] {
+            let out = if dec == "zlib" {
+                let mut d = flate2::read::ZlibDecoder::new(&raw[..]);
+                let mut v = Vec::new();
+                d.read_to_end(&mut v).map(|_| v)
+            } else {
+                let mut d = flate2::read::DeflateDecoder::new(&raw[..]);
+                let mut v = Vec::new();
+                d.read_to_end(&mut v).map(|_| v)
+            };
+            if let Ok(v) = out {
+                if let Ok(t) = String::from_utf8(v) {
+                    return Ok(t);
+                }
+            }
+        }
+        bail!("弹幕响应无法解码（{} 字节）", raw.len())
     }
 
     /// 普通 POST 表单（心跳这类不需要 wbi 的写接口）
@@ -988,13 +994,22 @@ impl Api {
         })
     }
 
-    /// 视频弹幕 XML（每 360 秒一段，segment_index 从 1 开始）
+    /// 视频弹幕 XML（旧接口，每 360 秒一段；实际常忽略 segment_index 且会截断）
     pub fn dm_xml(&self, cid: i64, aid: i64, segment: u32) -> Result<String> {
         let url = format!(
             "https://api.bilibili.com/x/v1/dm/list.so?type=1&oid={}&pid={}&segment_index={}",
             cid, aid, segment
         );
         self.raw_text(&url, "https://www.bilibili.com/")
+    }
+
+    /// 视频弹幕分段（网页播放器用的新接口，protobuf，每 360 秒一段，segment_index 从 1 开始）
+    pub fn dm_seg(&self, cid: i64, aid: i64, segment: u32) -> Result<Vec<u8>> {
+        let url = format!(
+            "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={}&pid={}&segment_index={}",
+            cid, aid, segment
+        );
+        self.raw_bytes(&url, "https://www.bilibili.com/")
     }
 
     /// 直播弹幕连接信息：token + 可用 comet 节点
